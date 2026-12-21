@@ -102,9 +102,9 @@ function changePort(port, log) {
 }
 
 export default {
-  id: 'cursor-bridge-control',
+  id: 'cursor-control',
   server: async (_input, options = {}) => {
-    const log = (message) => console.log(`[cursor-bridge-control] ${message}`);
+    const log = (message) => console.log(`[cursor-control] ${message}`);
     desired = optionPort() || validPort(options.controlPort) || DEFAULT_PORT;
     const tick = setInterval(() => {
       const next = optionPort();

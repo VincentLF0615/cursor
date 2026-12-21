@@ -1,6 +1,6 @@
 {
-  "name": "cursor-grok-build-bridge",
-  "version": "0.0.3",
+  "name": "cursor",
+  "version": "0.0.4",
   "type": "module",
   "description": "Cursor — Magpie bridge for Grok Build (Cursor) on Windows — works without a Cursor login, and shows Cursor models after signing in",
   "license": "MIT",
@@ -82,10 +82,10 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/VincentLF0615/cursor-grok-build-bridge.git"
+    "url": "git+https://github.com/VincentLF0615/cursor.git"
   },
-  "homepage": "https://github.com/VincentLF0615/cursor-grok-build-bridge#readme",
+  "homepage": "https://github.com/VincentLF0615/cursor#readme",
   "bugs": {
-    "url": "https://github.com/VincentLF0615/cursor-grok-build-bridge/issues"
+    "url": "https://github.com/VincentLF0615/cursor/issues"
   }
 }

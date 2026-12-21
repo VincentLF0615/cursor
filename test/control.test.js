@@ -218,7 +218,7 @@ test('control console serves a tokenised page and guards /api', async (t) => {
   assert.equal((await request(port, {path: '/ui.js'})).status, 200);
   assert.match(page.body, /id="github"/);
   // The package now points at this fork's GitHub repository.
-  assert.match(page.body, /window\.__BRIDGE_REPO__="https:\/\/github\.com\/VincentLF0615\/cursor-grok-build-bridge"/);
+  assert.match(page.body, /window\.__BRIDGE_REPO__="https:\/\/github\.com\/VincentLF0615\/cursor"/);
   assert.doesNotMatch(page.body, /__REPO_URL__/);
 
   const missing = await request(port, {path: '/api/status'});

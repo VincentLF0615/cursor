@@ -514,7 +514,7 @@ async function runModelTest(repoRoot, model) {
 async function runMagpieConnect(model) {
   const magpie = platform.current.magpieExecutable();
   if (!magpie) throw new Error('找不到 Magpie 可执行文件；请在 Magpie → Agents 中选择模型');
-  const result = await run(magpie, ['cursor-bridge', model], {timeout: 30000});
+  const result = await run(magpie, ['cursor-magpie', model], {timeout: 30000});
   if (!result.ok) {
     const detail = String(result.stderr || result.stdout || result.error || '')
       .split(/\r?\n/)

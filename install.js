@@ -37,7 +37,7 @@ try {
     acquireInstallerLock(lock);
     try {
       if(command==='uninstall') {
-        if(magpieReady) run(magpie,['cursor-bridge','default'],{optional:true});
+        if(magpieReady) run(magpie,['cursor-magpie','default'],{optional:true});
         await stopJob(p,domain);restoreProxy(path.join(p.root,'settings-journal.json'));
         // Remote-SSH profiles live on the user's servers; remove the bridge's
         // guarded block and CA from each enabled host best-effort. Missing
