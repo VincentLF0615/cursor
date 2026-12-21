@@ -124,8 +124,8 @@
         const label = `${agent?.id || ''} ${agent?.name || ''}`.trim();
         const ours = !label || /cursor-bridge/i.test(label) || /Cursor \(Grok Build\) Bridge/i.test(label) || /(Grok Build（Cursor）|Cursor)\s*·\s*Magpie Bridge/i.test(label);
         if (!ours) {
-          $('hint').textContent = `这是「${agent?.name || agent?.id}」的菜单；此入口只服务于 Cursor (Grok Build) Bridge。`;
-          $('tip').textContent = '请从 Cursor (Grok Build) Bridge 那一行的菜单打开。';
+          $('hint').textContent = `这是「${agent?.name || agent?.id}」的菜单；此入口只服务于 Cursor。`;
+          $('tip').textContent = '请从 Cursor 那一行的菜单打开。';
           return;
         }
         openConsole();

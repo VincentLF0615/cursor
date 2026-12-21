@@ -1,6 +1,6 @@
-﻿# Cursor (Grok Build) Bridge
+﻿# Cursor
 
-这是一个可直接安装到 Magpie 的 Windows 插件（v0.0.2，自有版本）。它把 Magpie 的模型目录和本地 Agent 网关接入 Cursor / Grok Build（安装目录可能仍叫 Cursor），同时保留 Grok Build 自己的登录、官方模型和 Tab 补全路径。
+这是一个可直接安装到 Magpie 的 Windows 插件（插件名就叫 **Cursor**，v0.0.3，自有版本）。它把 Magpie 的模型目录和本地 Agent 网关接入 Cursor / Grok Build（安装目录可能仍叫 Cursor），同时保留 Grok Build 自己的登录、官方模型和 Tab 补全路径。
 
 - **不登录 Cursor 也能用**：只使用 Magpie 模型时，不需要 Cursor 账号或订阅；客户端拉取官方目录失败会回退到本地目录，不会把模型菜单变成空白。
 - **登录后显示 Cursor 模型**：默认合并官方目录与 Magpie 目录，Cursor 官方模型和 Auto 保留在菜单里，Magpie 模型追加在后。
@@ -38,7 +38,7 @@ node install.js setup
 ## 使用
 
 1. 在 Magpie 中配置供应商并确认至少有一个可用模型或路由组。
-2. 在 Agents 页面启用 **Cursor (Grok Build) Bridge**，选择模型。
+2. 在 Agents 页面启用 **Cursor**，选择模型。
 3. 首次连接后完全退出并重新打开 Grok Build。后续模型切换会由后台自动同步，模型菜单没有刷新时重新打开模型选择器即可。
 4. 在 Agent 行菜单打开 **桥接控制台**，可以查看连接、模型、代理、证书、日志和数据库状态，也可以停止或重启后台。
 
@@ -84,7 +84,7 @@ npm pack --dry-run
 
 ## 更新
 
-- 发布新版本时，在 GitHub 创建与 `package.json` 版本一致的 Release / tag（例如 `v0.0.2`）。
+- 发布新版本时，在 GitHub 创建与 `package.json` 版本一致的 Release / tag（例如 `v0.0.3`）。
 - 从 GitHub 安装的插件可以在桥接控制台点“检查更新 → 立即升级并重启”，或者运行 `magpie plugin update`。
 - 从本地目录安装的插件不会自动检查更新；需要重新从 GitHub 安装或手动覆盖本地目录。
 

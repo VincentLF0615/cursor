@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.0.3（插件名改为 Cursor）
+
+- 插件显示名从 `Cursor (Grok Build) Bridge` 改为 **Cursor**，纪念已经改名的 Grok Build；包名、仓库名和内部 ID（`cursor-bridge`）保持不变。
+- 版本号升至 0.0.3；引擎仍为 0.2.50。
+
 ## 0.0.2（引擎 0.2.50：长对话多 reasoning 签名；Remote-SSH 小写代理）
 
 - 版本号升至 0.0.2（0.0.1 为初始 Windows 基线）。

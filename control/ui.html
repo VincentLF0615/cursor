@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Cursor (Grok Build) Bridge 控制台</title>
+<title>Cursor 控制台</title>
 <link rel="stylesheet" href="ui.css">
 </head>
 <body>
@@ -12,7 +12,7 @@
     <div class="identity">
       <span class="dot" id="dot" data-state="unknown"></span>
       <div>
-        <h1>Cursor (Grok Build) Bridge<span class="tip head-tip" role="button" tabindex="0" aria-label="控制台说明" data-tip="控制台只监听 127.0.0.1；Windows 通过宿主运行时调用 install.js。首次安装证书会弹出一次管理员确认。">?</span></h1>
+        <h1>Cursor<span class="tip head-tip" role="button" tabindex="0" aria-label="控制台说明" data-tip="控制台只监听 127.0.0.1；Windows 通过宿主运行时调用 install.js。首次安装证书会弹出一次管理员确认。">?</span></h1>
         <p class="sub" id="stateText">读取状态…</p>
       </div>
     </div>
@@ -776,8 +776,8 @@
     <button id="portDialogClose" class="ghost" type="button" aria-label="关闭" title="关闭">×</button>
   </div>
   <div class="store-dialog-body">
-    <p id="portDialogEmbedded">要修改控制端口，请回到 Magpie：在「插件」页找到 Cursor (Grok Build) Bridge 的选项（或重新打开插件页的端口设置卡片），修改 <code>controlPort</code>；保存后约 2 秒控制服务自动切换端口，再点顶部「刷新页面」即可。</p>
-    <p id="portDialogStandalone">当前在独立浏览器中打开：请在 Magpie 的「Cursor (Grok Build) Bridge」插件页或插件选项中修改 <code>controlPort</code>，保存后访问 <code>http://127.0.0.1:新端口/</code>。</p>
+    <p id="portDialogEmbedded">要修改控制端口，请回到 Magpie：在「插件」页找到 Cursor 的选项（或重新打开插件页的端口设置卡片），修改 <code>controlPort</code>；保存后约 2 秒控制服务自动切换端口，再点顶部「刷新页面」即可。</p>
+    <p id="portDialogStandalone">当前在独立浏览器中打开：请在 Magpie 的「Cursor」插件页或插件选项中修改 <code>controlPort</code>，保存后访问 <code>http://127.0.0.1:新端口/</code>。</p>
   </div>
   <div class="store-dialog-foot">
     <button id="portDialogOk" class="primary" type="button">知道了</button>

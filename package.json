@@ -1,17 +1,17 @@
 {
   "name": "cursor-grok-build-bridge",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "type": "module",
-  "description": "Cursor (Grok Build) bridge for Magpie models on Windows — works without a Cursor login, and shows Cursor models after signing in",
+  "description": "Cursor — Magpie bridge for Grok Build (Cursor) on Windows — works without a Cursor login, and shows Cursor models after signing in",
   "license": "MIT",
   "main": "./control/host.js",
   "magpie": {
     "agent": "./agent.js",
     "page": {
-      "title": "Cursor (Grok Build) Bridge",
+      "title": "Cursor",
       "titles": {
-        "zh": "Cursor（Grok Build）桥接控制台",
-        "zh-TW": "Cursor（Grok Build）橋接控制台"
+        "zh": "Cursor",
+        "zh-TW": "Cursor"
       },
       "file": "ui/console.html",
       "icon": "ui/cursor.svg",
