@@ -78,9 +78,31 @@ npm pack --dry-run
 
 测试覆盖配置校验、模型同步、固定回环端口、SSE/二进制协议、代理恢复、证书校验、安装回滚、Windows 启动入口、控制台 API 与数据库清理。
 
-## 安全边界
+## 安全模型与注意事项
 
-插件只允许回环 HTTP Magpie 网关，拒绝远程地址、带用户名密码的 URL 和带查询参数的网关。TLS CA 与私钥只写入本机配置目录。原生引擎和插件载荷在安装时做 SHA-256 校验，代理只在本机 `127.0.0.1` 监听。
+### 官方模型流量与本地代理
+
+桥接会在 Cursor/Grok Build 的 `http.proxy` 里写入 `127.0.0.1`，并让客户端信任一个本机 CA。这是**有意的本地 MITM**：客户端只认固定的 Cursor 端点，桥接必须在本地终止 TLS，才能把 Magpie 模型目录注入菜单，并把 Magpie 模型的 Agent 请求路由到本机 Magpie 网关。
+
+因此，只要桥接处于连接状态，经过代理的 Cursor API 流量（包括官方模型请求）都会在本机引擎里被解密，引擎可以读取请求头、提示词和工具结果。官方模型的请求仍由引擎转发到 Cursor 的真实上游，不会发给 Magpie 或第三方；只有 Magpie 模型的请求才会发到 `127.0.0.1:3425` 的 Magpie 网关。
+
+保留 Cursor 官方模型**不是**被代理的原因；即使关闭「显示官方模型」，只要桥接连接着，Agent 流量仍会经过本地代理。如果只用官方模型、不需要 Magpie，直接断开/停止桥接即可：Cursor 会恢复直连（代理按 journal 还原），此时不存在本地解密。官方目录合并会使用当前 Cursor 登录凭证向上游请求目录；401 时回退本地目录，凭证不会发给 Magpie。
+
+### 需要守住的东西
+
+- **本机 CA 私钥**：位于 `%APPDATA%\magpie-cursor-bridge\data\ca`，只有当前用户可读。拿到私钥的人可以对你伪造 Cursor 域名；不要导出、不要提交到 Git、不要放到共享目录。安装时 CA 会被加入信任存储（Windows 机器根证书需要一次 UAC）；**卸载会保留证书和数据**，不再使用时请手动从受信任的根证书颁发机构中删除这条 CA。
+- **代理边界**：引擎只监听 `127.0.0.1`；Remote-SSH 隧道也只绑定远端 `127.0.0.1:18672`。不要在防火墙/路由器上把 64620 或 18672 暴露出去；多用户远程主机上，同机其他用户理论上可以访问 18672。
+- **日志与数据库**：`engine.log`、`bridge.db` 和控制台诊断包可能包含提示词、工具结果和工作区路径；不要随手分享诊断包，不需要的会话/调用记录可以用控制台的数据库管理清理。日志脱敏只覆盖网关 Key 和 Authorization，不覆盖对话内容本身。
+- **Remote-SSH 痕迹**：启用主机会把 CA 写入远端 `~/.magpie-cursor-bridge/ca.crt`，并在远端登录 profile 里维护代理块；停用/卸载会清理。远端是共享机器时注意其他用户和 profile 的生效范围。
+- **自动更新**：Magpie 的 autoupdate 会在后台拉取插件更新并执行安装逻辑；请给 GitHub 账号开启 2FA、保护主分支，发版前检查 diff。不放心可以关闭：`magpie plugin autoupdate github:OWNER/cursor off`。引擎二进制固定 SHA-256，插件更新不会悄悄替换引擎；要换引擎必须改 `integrity.json` 并重建。
+- **杀软/EDR/受管设备**：MITM 代理和根证书安装很容易触发安全软件告警；公司或学校管理的设备上先确认政策，不要在禁止的环境安装。
+- **账号与条款**：官方模型仍使用你的 Cursor 账号和计费；桥接不是 Cursor 官方功能，Cursor 可能随时改变私有协议或限制此类接入，使用前请确认符合你的账号/组织政策。
+- **控制台**：只监听 `127.0.0.1:35801`，带每次启动的随机口令和 Host/Origin 校验；不要把 35801 映射到公网。
+- **Magpie 网关**：插件只允许回环 HTTP 地址，拒绝远程地址、带用户名密码的 URL 和带查询参数的网关；`connection.json` 里的网关 Key 只留在本机配置目录。
+
+### 引擎来源与校验
+
+原生引擎来自 [kingchen95272025/cursor-byok-enhanced](https://github.com/kingchen95272025/cursor-byok-enhanced)（MIT，上游 [leookun/cursor-byok](https://github.com/leookun/cursor-byok)）。内置的 0.2.50 基于上游 `engine-0.2.49` + 本项目补丁 [engine-patches/0.2.50.patch](https://github.com/VincentLF0615/cursor/blob/master/engine-patches/0.2.50.patch)（多 reasoning 签名修复），二进制的 SHA-256 固定在 `integrity.json`，安装时校验；也可以按补丁从源码重新构建。引擎实现的是 Cursor 私有协议，开源不等于官方支持；不信任这个二进制时，请不要在连接桥接的情况下使用官方模型。
 
 ## 更新
 
