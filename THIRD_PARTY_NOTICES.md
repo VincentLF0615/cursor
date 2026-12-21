@@ -1,0 +1,7 @@
+# Third-party notices
+
+The native bridge is built from [kingchen95272025/cursor-byok-enhanced](https://github.com/kingchen95272025/cursor-byok-enhanced), an independent fork of [leookun/cursor-byok](https://github.com/leookun/cursor-byok), MIT, copyright 2026 leookun (upstream tag v1.0.1, commit 2068ab20513288e6a0289d33febe872a30608610). This package bundles the Windows x64 engine built from the `engine-0.2.49` tag (commit 5c6c4371dddf4fbbd2da9cd3245cdb7e32ff6b5c) at `bin/win32-x64/cursor-magpie-bridge.exe`, with the local 0.2.50 patch in `engine-patches/0.2.50.patch` (multiple reasoning signatures) applied. The license is included as LICENSE. Dependency versions are pinned by the engine's Cargo.lock.
+
+The supervisor bundles jsonc-parser 3.3.1 (ESM runtime) in vendor/jsonc-parser, MIT, copyright Microsoft Corporation; its license is included as vendor/jsonc-parser/LICENSE.md. Dependencies of the native executable retain their respective licenses in their source packages.
+
+This plugin is a Windows fork based on [932633145/magpie-agent-cursor-bridge](https://github.com/932633145/magpie-agent-cursor-bridge) and [kingchen95272025/magpie-agent-cursor-bridge-enhanced](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced), both MIT. It is not affiliated with Cursor, Anysphere or the Magpie project. Magpie is a separate installed application; this package uses its public Agent Plugin interface. Compatibility was developed against v0.1.1220. This package does not bundle Magpie or Grok Build (Cursor).

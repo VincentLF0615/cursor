@@ -1,0 +1,255 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {tailFile, redact, classify, extractAssociations} from '../control/diagnostics.js';
+
+const temp = (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-diagnostics-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  return dir;
+};
+
+test('tailFile returns the last lines and reports truncation', (t) => {
+  const dir = temp(t);
+  const file = path.join(dir, 'engine.log');
+  fs.writeFileSync(file, Array.from({length: 10}, (_, index) => `line-${index}`).join('\n') + '\n');
+  const tail = tailFile(file, {lines: 3});
+  assert.equal(tail.exists, true);
+  assert.equal(tail.truncated, true);
+  assert.equal(tail.lines, 3);
+  assert.deepEqual(tail.text.split('\n'), ['line-7', 'line-8', 'line-9']);
+  const missing = tailFile(path.join(dir, 'missing.log'));
+  assert.equal(missing.exists, false);
+  assert.equal(missing.text, '');
+});
+
+test('redact hides bearer tokens, api keys and JSON secrets', () => {
+  const text = [
+    'Authorization: Bearer abcdefghijklmnop',
+    '{"key":"fake-secret","model":"m"}',
+    'api_key=fake-secret'
+  ].join('\n');
+  const out = redact(text);
+  assert.doesNotMatch(out, /abcdefghijklmnop|fake-secret/);
+  assert.match(out, /Authorization: Bearer \[redacted\]/);
+  assert.match(out, /"key":"\[redacted\]"/);
+  assert.match(out, /"model":"m"/);
+  assert.match(out, /api_key=\[redacted\]/);
+});
+
+test('redact hides prefixed and quoted secret keys', () => {
+  const text = [
+    '{"x-api-key":"api-value-1"}',
+    '{"gateway_key":"{{SECRET_mbtvpl66}}"}',
+    '{"x-auth-token":"auth-value-3"}',
+    '{"access_token":"access-value-4"}',
+    '{"apiKey":"camel-value-5"}',
+    '{"client-secret":"secret-value-6"}',
+    '{"password":"password-value-7"}',
+    '{"x-api-key" : "spaced-value-8"}',
+    'x-api-key=equal-value-9',
+    'x-api-key: "{{SECRET_wjilpw7n}}"',
+    'gateway_key: colon-value-10',
+    'x-auth-token=token-value-11',
+    'Authorization: Basic dXNlcjpwYXNzd29yZA==',
+    '{"authorization":"Basic {{SECRET_kfzxm2df}}"}'
+  ].join('\n');
+  const out = redact(text);
+  for (const secret of [
+    'api-value-1', '{{SECRET_mbtvpl66}}', 'auth-value-3', 'access-value-4',
+    'camel-value-5', 'secret-value-6', 'password-value-7', 'spaced-value-8',
+    'equal-value-9', '{{SECRET_wjilpw7n}}', 'token-value-11', 'dXNlcjpwYXNzd29yZA==',
+    '{{SECRET_kfzxm2df}}'
+  ]) {
+    assert.ok(!out.includes(secret), `${secret} must be redacted`);
+  }
+  assert.match(out, /"x-api-key":"\[redacted\]"/);
+  assert.match(out, /"gateway_key":"\[redacted\]"/);
+  assert.match(out, /"x-auth-token":"\[redacted\]"/);
+  assert.match(out, /"access_token":"\[redacted\]"/);
+  assert.match(out, /"apiKey":"\[redacted\]"/);
+  assert.match(out, /"client-secret":"\[redacted\]"/);
+  assert.match(out, /"x-api-key" : "\[redacted\]"/);
+  assert.match(out, /x-api-key=\[redacted\]/);
+  assert.match(out, /gateway_key=\[redacted\]/);
+  assert.match(out, /x-auth-token=\[redacted\]/);
+  assert.match(out, /Authorization: Basic \[redacted\]/);
+});
+
+test('redact follows URL query strings behind a non-secret key', () => {
+  const secret = '{{SECRET_qzv8mw4p}}';
+  const text = [
+    `GET https://gateway/v1/chat?api_key=${secret}`,
+    `https://h/v1?token=${secret}`,
+    `path=/v1?token=${secret}`,
+    `{"endpoint":"https://h/v1?x-auth-token=${secret}"}`,
+    `https://h/v1?gateway_key=${secret}`
+  ].join('\n');
+  const out = redact(text);
+  assert.ok(!out.includes(secret), 'the query value must be redacted');
+  assert.match(out, /api_key=\[redacted\]/);
+  assert.match(out, /\?token=\[redacted\]/);
+  assert.match(out, /x-auth-token=\[redacted\]/);
+  assert.match(out, /gateway_key=\[redacted\]/);
+  // The surrounding URL and JSON shape stay readable.
+  assert.match(out, /GET https:\/\/gateway\/v1\/chat\?/);
+  assert.match(out, /"endpoint":"https:\/\/h\/v1\?/);
+});
+
+test('redact matches concatenated access-token spellings', () => {
+  const secret = '{{SECRET_acct0ken}}';
+  const out = redact([`accesstoken=${secret}`, `{"accesstoken":"${secret}"}`, `ACCESSTOKEN=${secret}`].join('\n'));
+  assert.ok(!out.includes(secret));
+  assert.match(out, /accesstoken=\[redacted\]/);
+  assert.match(out, /"accesstoken":"\[redacted\]"/);
+});
+
+test('redact leaves non-secret names that merely contain a secret segment', () => {
+  assert.equal(redact('api: v2'), 'api: v2');
+  assert.equal(redact('{"apiBaseUrl":"https://h/v1"}'), '{"apiBaseUrl":"https://h/v1"}');
+  assert.equal(redact('{"token_count":"12"}'), '{"token_count":"12"}');
+});
+
+test('redact leaves ordinary words that contain key or token intact', () => {
+  const text = '{"monkey":"banana","hockey":"puck","keyboard":"qwerty","tokenizer":"words"}';
+  assert.equal(redact(text), text);
+  assert.equal(redact('monkey=banana hockey: puck'), 'monkey=banana hockey: puck');
+});
+
+test('redact keeps the existing bearer and sk- rules', () => {
+  const out = redact([
+    'Authorization: Bearer abcdefghijklmnop',
+    'Bearer abc.DEF-123456',
+    'sk-live-abcdef123456'
+  ].join('\n'));
+  assert.match(out, /Authorization: Bearer \[redacted\]/);
+  assert.match(out, /Bearer \[redacted\]/);
+  assert.match(out, /sk-\[redacted\]/);
+  assert.doesNotMatch(out, /abcdefghijklmnop|abc\.DEF-123456|sk-live-abcdef123456/);
+});
+
+test('classify maps known failures to actionable hints', () => {
+  const hints = classify('bridge requires an already trusted CA\nEADDRINUSE\nBidiAppend contains no AgentClientMessage');
+  assert.deepEqual(hints.map((hint) => hint.id), ['certificate', 'port', 'protocol']);
+  assert.match(hints[0].hint, /setup/);
+  assert.deepEqual(classify('all good'), []);
+  // "installed" must not be read as "stalled".
+  assert.deepEqual(classify('2026-01-01 agents-window windows launch entry installed'), []);
+  // The engine's Statsig decode fallback is expected and not a protocol break;
+  // a real agent-protocol decode error still reports one.
+  assert.deepEqual(classify('WARN analytics: Cursor Statsig bootstrap was invalid; using local bootstrap error=protobuf decode error: failed to decode Protobuf message: invalid wire type'), []);
+  assert.deepEqual(classify('ERROR bidi: failed to decode AgentClientMessage').map((hint) => hint.id), ['protocol']);
+});
+
+test('classify recognises a route wait timeout from the engine log', () => {
+  const hints = classify('WARN no append registered a route before the wait timeout; ending RunSSE with not_found request_id="req-1" timeout_ms=20000');
+  assert.deepEqual(hints.map((hint) => hint.id), ['route-timeout']);
+  assert.match(hints[0].hint, /20 秒/);
+});
+
+test('extractAssociations summarises engine request, conversation and tool-call ids', () => {
+  const log = [
+    '2026-12-19T03:37:44.946740Z  INFO cursor_server::api::cursor::handlers: bidi append received request_id=4d25a379-137a-44e1-ba08-0478a48a3f4b conversation_id=74719174-27f0-41ab-a5f0-108d3bda6c02 action=user_message',
+    '2026-12-19T03:37:44.950000Z  INFO cursor_server::api::cursor::handlers: routing Cursor Run to BYOK provider request_id=4d25a379-137a-44e1-ba08-0478a48a3f4b model_id=cf89d39b98c199df',
+    '2026-12-19T03:37:45.000000Z  INFO run{run_id=4d25a379-137a-44e1-ba08-0478a48a3f4b:320ebe36 conversation_id=74719174-27f0-41ab-a5f0-108d3bda6c02}: cursor_server::run::tool_round: tool result committed call_id="call_00_abc123"',
+    '2026-12-19T03:37:52.253915Z  INFO run{run_id=4d25a379-137a-44e1-ba08-0478a48a3f4b:320ebe36 conversation_id=74719174-27f0-41ab-a5f0-108d3bda6c02}: cursor_server::run::engine: Run ended outcome=Completed usage=Some(Usage { input_tokens: Some(1) })',
+    '2026-12-19T03:37:53.000000Z  INFO cursor_server::api::cursor::handlers: routing Cursor Run to Cursor upstream request_id=4d25a379-137a-44e1-ba08-0478a48a3f4b model_id=official-hash',
+    '2026-12-19T03:42:00.000000Z  WARN cursor_server::api::cursor::handlers: no append registered a route before the wait timeout; ending RunSSE with not_found request_id=deadbeef-0000-4000-8000-000000000001 timeout_ms=20000'
+  ].join('\n');
+  const result = extractAssociations(log);
+  assert.equal(result.requests.length, 2);
+  const first = result.requests.find((entry) => entry.requestId === '4d25a379-137a-44e1-ba08-0478a48a3f4b');
+  assert.equal(first.conversationId, '74719174-27f0-41ab-a5f0-108d3bda6c02');
+  assert.equal(first.modelId, 'official-hash');
+  assert.equal(first.route, 'cursor_official');
+  assert.deepEqual(first.actions, ['user_message']);
+  assert.deepEqual(first.toolCallIds, ['call_00_abc123']);
+  assert.equal(first.outcome, 'Completed');
+  assert.equal(first.routeTimeouts, 0);
+  const second = result.requests.find((entry) => entry.requestId === 'deadbeef-0000-4000-8000-000000000001');
+  assert.equal(second.conversationId, null);
+  assert.equal(second.routeTimeouts, 1);
+  assert.equal(second.outcome, null);
+  assert.equal(result.toolCalls.length, 1);
+  assert.deepEqual(result.toolCalls[0], {
+    toolCallId: 'call_00_abc123',
+    requestId: '4d25a379-137a-44e1-ba08-0478a48a3f4b',
+    conversationId: '74719174-27f0-41ab-a5f0-108d3bda6c02',
+    agentId: null,
+    lastSeen: '2026-12-19T03:37:45.000000Z'
+  });
+  // The summary only carries identifiers and outcomes, never message content.
+  assert.doesNotMatch(JSON.stringify(result), /Usage|input_tokens/);
+});
+
+test('extractAssociations tracks HTTP/2 RunRequest actions, model contexts and cancel routing', () => {
+  const log = [
+    '2026-12-20T12:00:00.000000Z  INFO cursor_server::local_app::agent_stream: agent run stream message received request_id=req-b message_type="run_request" action="inject_context" conversation_id="conv-1" injection_id="inj-1" expected_run_id="old-run" user_message_id="msg-1" request_run_id="old-run" pending_tool_calls=1 turns=2 root_messages=6',
+    '2026-12-20T12:00:00.010000Z  INFO cursor_server::cursor::compile::run: classified Cursor RunRequest action conversation_id=conv-1 request_id=req-b action="inject_context" starts_turn=true compacting=false background_completion=false pending_tool_calls=1 resume_with_pending_tools=false',
+    '2026-12-20T12:00:00.020000Z  INFO run{run_id=req-b:12345678 conversation_id=conv-1}: cursor_server::run::engine: model context prepared provider_call_index=1 checkpoint_id=2 messages=4 user_messages=2 assistant_messages=1 tool_messages=1 tail_message_ids=["runtime:inject-context:inj-1", "request-context:inject-context:inj-1"] trailing_user_message=true continue_tail=false',
+    '2026-12-20T12:00:00.030000Z  INFO cursor_server::cursor::conversation::runtime: cancel action received request_id="req-b" origin_request_id="" conversation_id="conv-1" conversation_source="request_alias"',
+    '2026-12-20T12:00:00.031000Z  INFO cursor_server::cursor::conversation::runtime: forwarding conversation action to active run transport request_id="req-b" active_request_id="req-a" conversation_id=conv-1',
+    '2026-12-20T12:00:00.032000Z  INFO cursor_server::cursor::conversation::runtime: cancel action received request_id="req-a" origin_request_id="req-b" conversation_id="conv-1" conversation_source="transport"',
+    '2026-12-20T12:00:00.033000Z  INFO cursor_server::cursor::conversation::runtime: cancelling active run on cancel action request_id="req-a" origin_request_id="req-b" conversation_id="conv-1" run_id=req-a:abcdef01',
+    '2026-12-20T12:00:00.034000Z  INFO run{run_id=req-a:abcdef01 conversation_id=conv-1}: cursor_server::run::engine: Run ended outcome=Cancelled usage=None',
+    '2026-12-20T12:00:00.040000Z  WARN cursor_server::cursor::conversation::runtime: cancel action dropped: no conversation binding request_id="mystery" origin_request_id=""'
+  ].join('\n');
+  const result = extractAssociations(log);
+  const b = result.requests.find((r) => r.requestId === 'req-b');
+  assert.deepEqual(b.actions, ['inject_context']);
+  assert.equal(b.pendingToolCalls, 1);
+  assert.equal(b.resumedPendingTools, false);
+  assert.deepEqual(b.injectionIds, ['inj-1']);
+  assert.equal(b.modelContexts, 1);
+  assert.equal(b.trailingUserMessage, true);
+  assert.equal(b.continueTail, false);
+  assert.equal(b.cancelReceived, 1);
+  assert.equal(b.cancelForwardedTo, 'req-a');
+  const a = result.requests.find((r) => r.requestId === 'req-a');
+  assert.equal(a.cancelApplied, true);
+  assert.equal(a.outcome, 'Cancelled');
+  const mystery = result.requests.find((r) => r.requestId === 'mystery');
+  assert.equal(mystery.cancelDropped, true);
+  const hints = classify('WARN cancel action dropped: no conversation binding request_id="mystery"\nunsupported Cursor RunRequest action: ShellCommandAction');
+  assert.deepEqual(hints.map((hint) => hint.id), ['cancel-unbound', 'unsupported-action']);
+});
+
+test('extractAssociations tracks interrupted tool resolutions and pending-round settlement', () => {
+  const log = [
+    '2026-12-21T01:00:00.000000Z  INFO cursor_server::local_app::agent_stream: agent run stream message received request_id="req-stop" message_type="run_request" action="cancel" conversation_id="conv-1" injection_id="" expected_run_id="" user_message_id="" interrupted_resolutions=1 resolution_tool_call_ids="call-1" pending_tool_calls=1 turns=3 root_messages=8',
+    '2026-12-21T01:00:00.010000Z  INFO cursor_server::cursor::conversation::runtime: cancel action received request_id="req-stop" origin_request_id="" conversation_id="conv-1" conversation_source="request_alias" interrupted_resolutions=1 resolution_tool_call_ids="call-1"',
+    '2026-12-21T01:00:00.020000Z  INFO run{run_id=req-stop:11111111 conversation_id=conv-1}: cursor_server::run::tool_round: pending tool call settled as interrupted round_id="req-stop:11111111:round:0" call_id="call-1" resolved_by_client=true settled=true',
+    '2026-12-21T01:00:00.030000Z  INFO cursor_server::cursor::compile::run: skipping replay of pending tool round; settling as interrupted conversation_id=conv-1 request_id=req-resume calls=1 tool_call_ids="call-1" stored_records=1 unsafe_tools="Shell" using_store_head=true',
+    '2026-12-21T01:00:00.040000Z  INFO run{run_id=req-resume:22222222 conversation_id=conv-1}: cursor_server::run::tool_round: tool round still waiting for client tool results round_id="req-resume:22222222:round:resume" elapsed_ms=30000 remaining=1 completed=0 pending_call_ids="call-1"',
+    '2026-12-21T01:00:00.050000Z  WARN run{run_id=req-resume:22222222 conversation_id=conv-1}: cursor_server::run::tool_round: resumed tool round timed out waiting for client results; settling as interrupted round_id="req-resume:22222222:round:resume" timeout_ms=120000 remaining=1 completed=0 tool_call_ids="call-1"',
+    '2026-12-21T01:00:00.060000Z  INFO cursor_server::cursor::conversation::runtime: retargeting context injection to active conversation run request_id="req-follow" injection_id="inj-9" from_expected_run_id="old-run" to_active_run_id="req-active"',
+    '2026-12-21T01:00:00.070000Z  WARN cursor_server::cursor::conversation::runtime: user message action dropped: no active run or conversation template can consume it request_id="req-orphan" origin_request_id="" conversation_id="" user_message_id="msg-x" allow_start=true',
+    '2026-12-21T01:00:00.080000Z  INFO cursor_server::cursor::conversation::runtime: starting new generation for queued context injection request_id="req-follow" origin_request_id="" conversation_id="conv-1" injection_id="inj-9"'
+  ].join('\n');
+  const result = extractAssociations(log);
+  const stop = result.requests.find((r) => r.requestId === 'req-stop');
+  assert.equal(stop.interruptedResolutions, 1);
+  assert.deepEqual(stop.resolutionToolCallIds, ['call-1']);
+  assert.equal(stop.pendingSettled, 1);
+  assert.equal(stop.clientResolvedTools, 1);
+  const resume = result.requests.find((r) => r.requestId === 'req-resume');
+  assert.equal(resume.replaySkipped, true);
+  assert.equal(resume.usingStoreHead, true);
+  assert.equal(resume.toolWaitLogs, 1);
+  assert.equal(resume.resumeTimedOut, true);
+  const follow = result.requests.find((r) => r.requestId === 'req-follow');
+  assert.equal(follow.injectionsRetargeted, 1);
+  assert.equal(follow.newGenerations, 1);
+  assert.deepEqual(follow.injectionIds, ['inj-9']);
+  const orphan = result.requests.find((r) => r.requestId === 'req-orphan');
+  assert.equal(orphan.userMessagesDropped, 1);
+  const hints = classify([
+    'WARN context injection rejected request_id="req-x" injection_id="inj-1"',
+    'WARN user message action dropped: no active run or conversation template can consume it',
+    'INFO skipping replay of pending tool round; settling as interrupted',
+    'INFO tool round still waiting for client tool results elapsed_ms=30000'
+  ].join('\n'));
+  assert.deepEqual(hints.map((hint) => hint.id), ['injection-rejected', 'user-message-dropped', 'resume-settled', 'tool-wait']);
+});
