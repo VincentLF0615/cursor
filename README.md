@@ -1,6 +1,6 @@
 ﻿# Cursor
 
-这是一个可直接安装到 Magpie 的 Windows 插件（插件名就叫 **Cursor**，v0.0.4，自有版本）。它把 Magpie 的模型目录和本地 Agent 网关接入 Cursor / Grok Build（安装目录可能仍叫 Cursor），同时保留 Grok Build 自己的登录、官方模型和 Tab 补全路径。
+这是一个可直接安装到 Magpie 的 Windows 插件（插件名就叫 **Cursor**，v0.0.5，自有版本）。它把 Magpie 的模型目录和本地 Agent 网关接入 Cursor / Grok Build（安装目录可能仍叫 Cursor），同时保留 Grok Build 自己的登录、官方模型和 Tab 补全路径。
 
 - **不登录 Cursor 也能用**：只使用 Magpie 模型时，不需要 Cursor 账号或订阅；客户端拉取官方目录失败会回退到本地目录，不会把模型菜单变成空白。
 - **登录后显示 Cursor 模型**：默认合并官方目录与 Magpie 目录，Cursor 官方模型和 Auto 保留在菜单里，Magpie 模型追加在后。
@@ -64,7 +64,7 @@ node install.js uninstall
 ## 平台与兼容性
 
 - Windows x64（ARM64 以 x64 模拟方式运行）
-- 当前引擎已验证 Cursor / Grok Build `3.28.x–3.35.4`。更高版本不会被强制阻止，控制台会显示“未验证”，建议先做一次短对话和工具调用自检。
+- 当前引擎已验证 Cursor / Grok Build `3.28.x–3.35.11`。更高版本不会被强制阻止，控制台会显示“未验证”，建议先做一次短对话和工具调用自检。
 - Cursor 私有协议变化或需要更新内置引擎时，从 `cursor-byok-enhanced` 的 `engine-0.2.49` 出发，应用本项目补丁（0.2.50：一条 assistant 消息允许多个 reasoning 签名），在 x99-t8d 上交叉编译 Windows x64，替换 `bin/win32-x64/cursor-magpie-bridge.exe` 并更新 `integrity.json` 的摘要。
 
 ## 本地验证
@@ -84,7 +84,7 @@ npm pack --dry-run
 
 ## 更新
 
-- 发布新版本时，在 GitHub 创建与 `package.json` 版本一致的 Release / tag（例如 `v0.0.4`）。
+- 发布新版本时，在 GitHub 创建与 `package.json` 版本一致的 Release / tag（例如 `v0.0.5`）。
 - 从 GitHub 安装的插件可以在桥接控制台点“检查更新 → 立即升级并重启”，或者运行 `magpie plugin update`。
 - 从本地目录安装的插件不会自动检查更新；需要重新从 GitHub 安装或手动覆盖本地目录。
 

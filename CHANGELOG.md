@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.0.5（标记 Grok Build 3.35.11 已验证）
+
+- 将 Cursor / Grok Build 实测上限从 `3.35.4` 提升到 `3.35.11`：本地 app、Remote-SSH 到 x99-t8d、长对话续跑、官方模型与 Magpie 模型合并、多轮工具调用均已真机验证。
+- 版本号升至 0.0.5；引擎仍为 0.2.50。
+
+## 0.0.4（包名、仓库与内部 ID 改为 cursor）
+
+- 包名与 GitHub 仓库改为 `cursor`；控制服务 id 改为 `cursor-control`。
+- Agent id 使用 `cursor-magpie`：单独的 `cursor` 会与 Magpie 内置的 Cursor CLI agent 冲突，导致 agent 从 Agents 页消失。
+- 状态目录 `%APPDATA%\magpie-cursor-bridge`、服务名 `local.magpie.cursor-bridge` 和钩子标记保持不变，避免迁移丢失 CA、连接和数据库。
+- 版本号升至 0.0.4；引擎仍为 0.2.50。
+
 ## 0.0.3（插件名改为 Cursor）
 
 - 插件显示名从 `Cursor (Grok Build) Bridge` 改为 **Cursor**，纪念已经改名的 Grok Build；包名、仓库名和内部 ID（`cursor-bridge`）保持不变。
