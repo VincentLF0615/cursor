@@ -1,7 +1,7 @@
 {
-  "version": "0.0.7",
-  "engineVersion": "0.2.51",
+  "version": "0.0.8",
+  "engineVersion": "0.2.52",
   "platforms": {
-    "win32-x64": "3073111709e19665373c04f65b885e84ac907b4fd35288c61543f4079ac1cdbf"
+    "win32-x64": "53ddbd991ae0ae7f444aafabcb5f7e94812c8d238fd7a30d48dac417263fd290"
   }
 }

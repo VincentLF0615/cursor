@@ -78,7 +78,7 @@ test('fresh machines generate distinct CAs without a BYOK install, database or t
 test('package metadata pins the Windows engine',()=>{
  const integrity=JSON.parse(fs.readFileSync(path.join(source,'integrity.json'),'utf8'));
  assert.equal(integrity.version,version);
- assert.equal(integrity.engineVersion,'0.2.51');
+ assert.equal(integrity.engineVersion,'0.2.52');
  // Every platform was rebuilt for this release, so no per-platform pin remains.
  assert.equal(integrity.platformEngineVersions,undefined);
  // This build is Windows-only: exactly one platform and no download fallback.
@@ -106,34 +106,59 @@ test('certificate trust uses SSL policy and argument arrays, and refuses failed 
  trusted=false;assert.throws(()=>initializeCertificate(engine,p,exec,{trust:false}),/尚未受信任/);
  assert.throws(()=>initializeCertificate(engine,p,(cmd,args)=>args[0]==='--init-ca'?{stdout:'{}'}:{status:1}),/信任未完成/);
 });
-test('windows certificate trust elevates once and verifies the machine Root store',{skip:!IS_WIN},t=>{
- const p=fakePaths(t);
- fs.mkdirSync(path.join(p.root,'data/ca'),{recursive:true});
- fs.writeFileSync(path.join(p.root,'data/ca/ca.crt'),`-----BEGIN CERTIFICATE-----\n${Buffer.from('test-certificate-body').toString('base64')}\n-----END CERTIFICATE-----\n`);
- const calls=[];let elevated=false,elevations=0;
+function windowsTrustExec({user=false,machine=false,declineDelete=false,deleteClearsUser=false}={}) {
+ const calls=[];
+ let userTrusted=user,machineTrusted=machine,elevations=0;
  const exec=(cmd,args)=>{
   calls.push({cmd,args});
   if(args[0]==='--init-ca')return {status:0,stdout:'{"ca":"untrusted"}'};
+  if(args[0]==='-addstore'&&args[1]==='-user'){userTrusted=true;return {status:0,stdout:''};}
   const script=String(args.at(-1)||'');
-  if(script.includes('Start-Process')){elevated=true;elevations+=1;return {status:0,stdout:''};}
+  if(script.includes('Start-Process')){
+   elevations+=1;
+   if(!declineDelete&&script.includes('-delstore')) {
+    machineTrusted=false;
+    if(deleteClearsUser) userTrusted=false;
+   }
+   return {status:declineDelete?1:0,stdout:'',stderr:declineDelete?'canceled':''};
+  }
   const thumb=(script.match(/eq '([0-9A-F]+)'/)||[])[1]||'';
-  return {status:0,stdout:elevated?thumb:''};
+  const trusted=script.includes('CurrentUser')?userTrusted:machineTrusted;
+  return {status:0,stdout:trusted?thumb:''};
  };
- initializeCertificate(engine,p,exec);
- assert.equal(elevations,1,'one UAC elevation');
- const add=calls.find(c=>String(c.args.at(-1)||'').includes("'-addstore'"));
- assert.ok(add,'certutil -addstore runs elevated');
- assert.match(String(add.args.at(-1)),/'-addstore','Root'/);
- initializeCertificate(engine,p,exec);
- assert.equal(elevations,1,'an already trusted CA skips the prompt');
- assert.throws(()=>initializeCertificate(engine,p,exec,{trust:false}),/尚未受信任/);
+ return {exec,calls,elevations:()=>elevations};
+}
+test('windows certificate trust uses the current user store and removes a machine copy',{skip:!IS_WIN},t=>{
+ const p=fakePaths(t);
+ fs.mkdirSync(path.join(p.root,'data/ca'),{recursive:true});
+ fs.writeFileSync(path.join(p.root,'data/ca/ca.crt'),`-----BEGIN CERTIFICATE-----\n${Buffer.from('test-certificate-body').toString('base64')}\n-----END CERTIFICATE-----\n`);
+ const harness=windowsTrustExec({machine:true});
+ initializeCertificate(engine,p,harness.exec);
+ assert.equal(harness.elevations(),1,'one UAC elevation to delete the machine CA');
+ const add=harness.calls.find(c=>c.args[0]==='-addstore');
+ assert.deepEqual(add.args.slice(0,3),['-addstore','-user','Root']);
+ assert.ok(harness.calls.some(c=>String(c.args.at(-1)||'').includes("'-delstore'")));
+ initializeCertificate(engine,p,harness.exec);
+ assert.equal(harness.elevations(),1,'an already trusted user CA skips the prompt');
+ assert.throws(()=>initializeCertificate(engine,p,harness.exec,{trust:false}),/尚未受信任/);
 });
 test('windows trust fails clearly when the administrator prompt is declined',{skip:!IS_WIN},t=>{
  const p=fakePaths(t);
  fs.mkdirSync(path.join(p.root,'data/ca'),{recursive:true});
  fs.writeFileSync(path.join(p.root,'data/ca/ca.crt'),`-----BEGIN CERTIFICATE-----\n${Buffer.from('declined-certificate').toString('base64')}\n-----END CERTIFICATE-----\n`);
- const exec=(cmd,args)=>args[0]==='--init-ca'?{status:0,stdout:'{"ca":"untrusted"}'}:{status:1,stdout:'',stderr:'canceled'};
- assert.throws(()=>initializeCertificate(engine,p,exec),/管理员确认/);
+ const harness=windowsTrustExec({machine:true,declineDelete:true});
+ assert.throws(()=>initializeCertificate(engine,p,harness.exec),/管理员确认/);
+});
+test('windows trust re-adds the user certificate when deleting the machine copy clears it',{skip:!IS_WIN},t=>{
+ const p=fakePaths(t);
+ fs.mkdirSync(path.join(p.root,'data/ca'),{recursive:true});
+ fs.writeFileSync(path.join(p.root,'data/ca/ca.crt'),`-----BEGIN CERTIFICATE-----\n${Buffer.from('cleared-with-machine-certificate').toString('base64')}\n-----END CERTIFICATE-----\n`);
+ const harness=windowsTrustExec({user:true,machine:true,deleteClearsUser:true});
+ initializeCertificate(engine,p,harness.exec);
+ const deleteAt=harness.calls.findIndex(c=>String(c.args.at(-1)||'').includes("'-delstore'"));
+ const addAt=harness.calls.findIndex(c=>c.args[0]==='-addstore');
+ assert.ok(deleteAt>=0&&addAt>deleteAt,'user store is filled only after the machine copy is gone');
+ assert.equal(harness.elevations(),1);
 });
 test('service plist escapes paths and uses an installed runtime, independent of nvm and Magpie cache',t=>{
  const p=fakePaths(t);const xml=plistText(p,'/tmp/A & B/runtime','/tmp/A < B/release');

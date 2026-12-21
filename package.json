@@ -1,6 +1,6 @@
 {
   "name": "cursor",
-  "version": "0.0.7",
+  "version": "0.0.8",
   "type": "module",
   "description": "Cursor — Magpie bridge for Grok Build (Cursor) on Windows — works without a Cursor login, and shows Cursor models after signing in",
   "license": "MIT",

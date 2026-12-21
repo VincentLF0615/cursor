@@ -9,6 +9,7 @@ import {gatewayModels,resolveConnection,magpieGatewayBase} from './lib/config.js
 import {read as readBridgeSettings,write as writeBridgeSettings,applyModelPreferences} from './lib/bridge-settings.js';
 import platform from './lib/platform.js';
 import {createSupervisor} from './lib/supervisor.js';
+import {verifyEngine} from './lib/install.js';
 import {acquireSupervisorLock} from './lib/supervisor-lock.js';
 import {pruneDatabase} from './control/database.js';
 import {runRetentionWorker} from './lib/retention.js';
@@ -378,6 +379,7 @@ if(command==='status') {
     // The engine stays in follow-client mode so switching protocols never
     // restarts it; explicit choices are enforced through Cursor's settings
     // keys (and the relaunched daemon), not through GetServerConfig.
+    verifyEngine:()=>verifyEngine(packageDir,platform.enginePathFor(packageDir)),
     spawnEngine:({mode,subagentMode,showOfficialModels,preferredProxyPort:port})=>spawn(platform.enginePathFor(packageDir),[file('effective.json')],{
       env:withLoopbackNoProxy({...process.env,CURSOR_BYOK_DATA_DIR:file('data'),CURSOR_BRIDGE_RUN_MODE:mode,CURSOR_BRIDGE_SUBAGENT_MODE:subagentMode,CURSOR_BRIDGE_OFFICIAL_MODELS:showOfficialModels?'1':'0',CURSOR_BRIDGE_HTTP_PROTOCOL:'auto',...(port?{CURSOR_BRIDGE_PROXY_PORT:port}:{})}),stdio:['pipe','pipe','pipe'],windowsHide:true
     }),

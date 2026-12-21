@@ -67,6 +67,7 @@ function harness(options={}) {
       if(options.applyProxy) options.applyProxy(proxy,state);
     },
     restoreProxy:()=>{events.push(['restore']);state.restores+=1;if(options.restoreProxy) options.restoreProxy(state);},
+    verifyEngine:options.verifyEngine,
     pruneDatabase:options.pruneDatabase,
     onPrune:options.onPrune,
     reconcileOrca:options.reconcileOrca,
@@ -106,6 +107,13 @@ test('a failing restore during shutdown still publishes stopped',async()=>{
  const h=harness({maxTicks:1,restoreProxy:()=>{throw new Error('invalid settings JSONC');}});
  await h.supervisor.run();
  assert.ok(h.state.publishes.some(entry=>entry.state==='stopped'));
+});
+test('a failed engine check does not spawn the process',async()=>{
+  const h=harness({maxTicks:1,verifyEngine:()=>{throw new Error('桥接程序校验失败（win32-x64），请重新下载完整安装包');}});
+  await h.supervisor.run();
+  assert.equal(h.state.spawns.length,0);
+  const error=h.state.publishes.find(entry=>entry.state==='error');
+  assert.match(error.reason,/校验失败/);
 });
 test('a valid connection starts the engine and publishes the proxy',async()=>{
   const h=harness({maxTicks:1});

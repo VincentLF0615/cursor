@@ -1,0 +1,821 @@
+diff --git a/server/src/bin/cursor-magpie-bridge.rs b/server/src/bin/cursor-magpie-bridge.rs
+index 29dab8a..5b37824 100644
+--- a/server/src/bin/cursor-magpie-bridge.rs
++++ b/server/src/bin/cursor-magpie-bridge.rs
+@@ -111,7 +111,7 @@ fn catalogue(bytes: &[u8]) -> Result<BridgeCatalogue, Box<dyn std::error::Error>
+                 "group_name":"Magpie", "type": model_type, "base_url": c.gateway.trim_end_matches('/'),
+                 "api_key":c.key, "tooltip_data":format!("Magpie / {}",m.id), "model_id":m.id,
+                 "context_window_tokens":m.context.filter(|v| *v > 0),
+-                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.49"}
++                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.52"}
+             });
+             if let Some(endpoint) = openai_endpoint {
+                 value["openai_endpoint"] = json!(endpoint);
+@@ -182,11 +182,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
+     );
+     let argument = std::env::args().nth(1);
+     if argument.as_deref() == Some("--version") {
+-        println!("0.2.49");
++        println!("0.2.52");
+         return Ok(());
+     }
+     if argument.as_deref() == Some("--help") || argument.is_none() {
+-        println!("cursor-magpie-bridge 0.2.49\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
++        println!("cursor-magpie-bridge 0.2.52\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
+         return Ok(());
+     }
+     // A dedicated directory is mandatory: never open the desktop BYOK database.
+diff --git a/server/src/cursor/checkpoint/messages/decode.rs b/server/src/cursor/checkpoint/messages/decode.rs
+index a601212..dc6eca7 100644
+--- a/server/src/cursor/checkpoint/messages/decode.rs
++++ b/server/src/cursor/checkpoint/messages/decode.rs
+@@ -185,11 +185,11 @@ fn decode_assistant(value: &Value, internal_id: &str) -> Result<MessageContent>
+             Some("reasoning") => {
+                 thinking.push_str(part.get("text").and_then(Value::as_str).unwrap_or_default());
+                 if let Some(signature) = part.get("signature").and_then(Value::as_str) {
+-                    if replay_state.is_some() {
+-                        return Err(Error::Protocol(
+-                            "Cursor assistant has multiple reasoning signatures".into(),
+-                        ));
+-                    }
++                    // A long conversation can contain several signed reasoning
++                    // blocks in one assistant message (model switches or a
++                    // resumed tool round). The provider replay state is a single
++                    // envelope, so keep the most recent signature instead of
++                    // rejecting a history the client can still continue.
+                     replay_state = Some(decode_replay_state(signature)?);
+                 }
+             }
+@@ -257,3 +257,33 @@ fn required_string<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
+         .and_then(Value::as_str)
+         .ok_or_else(|| Error::Protocol(format!("Cursor message is missing {name}")))
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++
++    #[test]
++    fn multiple_reasoning_signatures_keep_the_last_one() {
++        let value = json!({
++            "content": [
++                {"type": "reasoning", "text": "first", "signature": "opaque-1"},
++                {"type": "reasoning", "text": "second", "signature": "opaque-2"},
++                {"type": "text", "text": "done"}
++            ]
++        });
++        let decoded =
++            decode_assistant(&value, "internal").expect("multiple signatures are accepted");
++        if let MessageContent::Assistant {
++            thinking,
++            replay_state,
++            ..
++        } = decoded
++        {
++            assert_eq!(thinking, "firstsecond");
++            assert!(replay_state.is_some());
++        } else {
++            panic!("assistant content expected");
++        }
++    }
++}
+diff --git a/server/src/cursor/services/model_catalog.rs b/server/src/cursor/services/model_catalog.rs
+index 84b0d55..bb8d8f4 100644
+--- a/server/src/cursor/services/model_catalog.rs
++++ b/server/src/cursor/services/model_catalog.rs
+@@ -18,7 +18,7 @@ use prost::Message;
+ use crate::{
+     api::cursor::proxy::{self, CursorProxy},
+     cursor::{protocol::proto::agent::v1 as agent, transport::TransportRegistry},
+-    model::{format_token_count, parse_token_count, ModelConfig},
++    model::{format_token_count, ModelConfig},
+     plugin::PluginModelDescriptor,
+     Error, Result,
+ };
+@@ -295,20 +295,34 @@ fn variant_string(name: &str, context: &str, effort: Option<&str>, fast: bool) -
+ }
+ 
+ fn context_options(context_window_tokens: Option<u64>) -> Vec<(String, String)> {
+-    let mut contexts = CONTEXTS
++    // A declared window is the only tier. The shared 200K-1M menu is only the
++    // fallback for a plugin model that does not declare one, and a window that
++    // is not one of those five numbers is no longer labeled Custom.
++    if let Some(tokens) = context_window_tokens.filter(|tokens| *tokens > 0) {
++        return vec![(tokens.to_string(), context_tier_label(tokens))];
++    }
++    CONTEXTS
+         .into_iter()
+         .map(|(value, display_name)| (value.to_owned(), display_name.to_owned()))
+-        .collect::<Vec<_>>();
+-    if let Some(tokens) = context_window_tokens {
+-        let value = tokens.to_string();
+-        let duplicate = contexts
+-            .iter()
+-            .any(|(existing, _)| parse_token_count(existing) == Some(tokens));
+-        if !duplicate {
+-            contexts.push((value, format!("{} (Custom)", format_token_count(tokens))));
++        .collect()
++}
++
++/// Compact name for a round thousand or million. Anything else keeps the exact
++/// count, so 1,048,576 stays distinct from the 1,000,000 preset called 1M.
++fn context_tier_label(tokens: u64) -> String {
++    let compact = format_token_count(tokens);
++    if !compact.chars().all(|ch| ch.is_ascii_digit()) {
++        return compact;
++    }
++    let raw = tokens.to_string();
++    let mut grouped = String::new();
++    for (index, ch) in raw.chars().rev().enumerate() {
++        if index > 0 && index % 3 == 0 {
++            grouped.push(',');
+         }
++        grouped.push(ch);
+     }
+-    contexts
++    grouped.chars().rev().collect()
+ }
+ 
+ /// Restrict a dedicated bridge to its own provider catalogue.
+@@ -1022,6 +1036,10 @@ fn model_variants(
+     } else {
+         &[None]
+     };
++    let default_context = contexts
++        .first()
++        .map(|(value, _)| value.as_str())
++        .unwrap_or(DEFAULT_CONTEXT);
+     let mut variants = Vec::with_capacity(contexts.len() * efforts.len() * 2);
+     for (context, context_name) in contexts {
+         for effort in efforts {
+@@ -1032,6 +1050,7 @@ fn model_variants(
+                     tooltip,
+                     context,
+                     context_name,
++                    default_context,
+                     *effort,
+                     fast,
+                 ));
+@@ -1047,11 +1066,12 @@ fn model_variant(
+     tooltip: &TooltipData,
+     context: &str,
+     context_name: &str,
++    default_context: &str,
+     effort: Option<(&str, &str)>,
+     fast: bool,
+ ) -> ModelVariant {
+     let mut suffix = Vec::with_capacity(3);
+-    if context != DEFAULT_CONTEXT {
++    if context != default_context {
+         suffix.push(context_name);
+     }
+     if let Some((_, effort_name)) = effort {
+@@ -1069,7 +1089,7 @@ fn model_variant(
+         )
+     };
+     let is_default =
+-        context == DEFAULT_CONTEXT && !fast && effort.is_none_or(|(effort, _)| effort == "high");
++        context == default_context && !fast && effort.is_none_or(|(effort, _)| effort == "high");
+     let mut parameter_values = vec![ModelParameterValue {
+         id: "context".into(),
+         value: context.into(),
+@@ -1666,4 +1686,76 @@ mod tests {
+         corrupted[5] = 2;
+         assert!(decode_cached_catalogue(&corrupted).is_none());
+     }
++
++    #[test]
++    fn declared_context_is_its_own_tier() {
++        let mut spec = model();
++        spec.context_window_tokens = Some(1_048_576);
++        let available = available_model(&spec);
++        assert_eq!(
++            context_parameter(&available),
++            vec![("1048576".to_owned(), "1,048,576".to_owned())]
++        );
++        assert!(available.variants.iter().all(|variant| {
++            variant
++                .parameter_values
++                .iter()
++                .any(|value| value.id == "context" && value.value == "1048576")
++        }));
++        let default_variant = available
++            .variants
++            .iter()
++            .find(|variant| variant.is_default_non_max_config == Some(true))
++            .expect("the model window is the default tier");
++        assert!(default_variant.display_name.contains("High"));
++        assert!(!default_variant.display_name.contains("1,048,576"));
++    }
++
++    #[test]
++    fn round_counts_use_a_compact_context_tier() {
++        let cases = [
++            (1_000_000, "1000000", "1M"),
++            (256_000, "256000", "256K"),
++            (500_000, "500000", "500K"),
++            (262_144, "262144", "262,144"),
++        ];
++        for (tokens, value, label) in cases {
++            let mut spec = model();
++            spec.context_window_tokens = Some(tokens);
++            assert_eq!(
++                context_parameter(&available_model(&spec)),
++                vec![(value.to_owned(), label.to_owned())],
++                "{tokens}"
++            );
++        }
++    }
++
++    #[test]
++    fn undeclared_context_keeps_shared_tiers() {
++        assert_eq!(context_options(None).len(), CONTEXTS.len());
++        assert_eq!(context_options(None)[0].0, "200k");
++        assert!(context_options(Some(0)).iter().any(|(value, _)| value == "200k"));
++    }
++
++    fn context_parameter(model: &AvailableModel) -> Vec<(String, String)> {
++        model
++            .parameter_definitions
++            .iter()
++            .find(|parameter| parameter.id == "context")
++            .and_then(|parameter| parameter.parameter_type.as_ref())
++            .and_then(|kind| kind.enum_parameter.as_ref())
++            .map(|parameter| {
++                parameter
++                    .values
++                    .iter()
++                    .map(|value| {
++                        (
++                            value.value.clone(),
++                            value.display_name.clone().unwrap_or_default(),
++                        )
++                    })
++                    .collect()
++            })
++            .unwrap_or_default()
++    }
+ }
+diff --git a/server/src/local_app/ca/mod.rs b/server/src/local_app/ca/mod.rs
+index b6f8d92..38b1269 100644
+--- a/server/src/local_app/ca/mod.rs
++++ b/server/src/local_app/ca/mod.rs
+@@ -46,9 +46,14 @@ impl CaManager {
+         self.dir.join("ca.key")
+     }
+ 
++    fn read_key_pem(&self) -> std::io::Result<String> {
++        let bytes = fs::read(self.key_path())?;
++        read_stored_key(&self.dir, &self.key_path(), &bytes)
++    }
++
+     pub fn state(&self) -> Result<CaState> {
+         let cert = fs::read_to_string(self.cert_path());
+-        let key = fs::read_to_string(self.key_path());
++        let key = self.read_key_pem();
+         match (cert, key) {
+             (Err(cert_error), Err(key_error))
+                 if cert_error.kind() == std::io::ErrorKind::NotFound
+@@ -72,7 +77,9 @@ impl CaManager {
+ 
+     pub fn load(&self) -> Result<LoadedCa> {
+         let cert = fs::read_to_string(self.cert_path())?;
+-        let key = fs::read_to_string(self.key_path())?;
++        let key = self
++            .read_key_pem()
++            .map_err(|error| Error::Config(format!("read CA key: {error}")))?;
+         Ok(LoadedCa {
+             issuer: parse_issuer(&cert, &key)?,
+         })
+@@ -143,12 +150,55 @@ impl CaManager {
+         let cert = params
+             .self_signed(&key)
+             .map_err(|error| Error::Config(format!("generate CA certificate: {error}")))?;
+-        write_atomic(&self.key_path(), key.serialize_pem().as_bytes(), 0o600)?;
++        write_key(&self.dir, &self.key_path(), &key.serialize_pem())?;
+         write_atomic(&self.cert_path(), cert.pem().as_bytes(), 0o644)?;
+         Ok(())
+     }
+ }
+ 
++fn read_stored_key(
++    dir: &std::path::Path,
++    path: &std::path::Path,
++    bytes: &[u8],
++) -> std::io::Result<String> {
++    #[cfg(target_os = "windows")]
++    if windows::is_protected_key(bytes) {
++        return windows::unprotect_key(bytes).map_err(|error| {
++            std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
++        });
++    }
++    let pem = String::from_utf8(bytes.to_vec())
++        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
++    #[cfg(target_os = "windows")]
++    if pem.contains("PRIVATE KEY") {
++        write_key(dir, path, &pem).map_err(|error| {
++            std::io::Error::new(std::io::ErrorKind::Other, error.to_string())
++        })?;
++    }
++    #[cfg(not(target_os = "windows"))]
++    {
++        let _ = (dir, path);
++    }
++    Ok(pem)
++}
++
++fn write_key(dir: &std::path::Path, path: &std::path::Path, pem: &str) -> Result<()> {
++    #[cfg(target_os = "windows")]
++    {
++        // Restrict the directory first so the new key inherits that ACL.
++        // Applying (OI)(CI) to the file itself drops the user's own access.
++        windows::restrict_directory(dir)?;
++        let protected = windows::protect_key(pem)?;
++        write_atomic(path, &protected, 0o600)?;
++        return Ok(());
++    }
++    #[cfg(not(target_os = "windows"))]
++    {
++        let _ = dir;
++        write_atomic(path, pem.as_bytes(), 0o600)
++    }
++}
++
+ fn parse_issuer(cert: &str, key: &str) -> Result<Issuer<'static, KeyPair>> {
+     let key =
+         KeyPair::from_pem(key).map_err(|error| Error::Config(format!("parse CA key: {error}")))?;
+diff --git a/server/src/local_app/ca/windows.rs b/server/src/local_app/ca/windows.rs
+index 1c8a09e..ca56887 100644
+--- a/server/src/local_app/ca/windows.rs
++++ b/server/src/local_app/ca/windows.rs
+@@ -1,20 +1,145 @@
+ //! Implements Windows-specific certificate authority integration.
+ //! Native Windows system root-store access without external command-line tools.
+ 
+-use std::{ffi::c_void, io, ptr, slice};
++use std::{ffi::c_void, io, path::Path, process::Command, ptr, slice};
+ 
+ use windows_sys::Win32::Security::Cryptography::{
+-    CertCloseStore, CertEnumCertificatesInStore, CertOpenStore, CERT_STORE_OPEN_EXISTING_FLAG,
+-    CERT_STORE_PROV_SYSTEM_W, CERT_STORE_READONLY_FLAG, CERT_SYSTEM_STORE_LOCAL_MACHINE,
++    CertCloseStore, CertEnumCertificatesInStore, CertOpenStore, CryptProtectData,
++    CryptUnprotectData, CERT_STORE_OPEN_EXISTING_FLAG, CERT_STORE_PROV_SYSTEM_W,
++    CERT_STORE_READONLY_FLAG, CERT_SYSTEM_STORE_CURRENT_USER, CERT_SYSTEM_STORE_LOCAL_MACHINE,
++    CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+ };
+ 
+ use crate::{Error, Result};
+ 
+ const ROOT_STORE: [u16; 5] = [b'R' as u16, b'O' as u16, b'O' as u16, b'T' as u16, 0];
++const KEY_MAGIC: &[u8] = b"CURDPAPI1";
++
++#[link(name = "kernel32")]
++extern "system" {
++    fn LocalFree(hmem: *mut c_void) -> *mut c_void;
++}
+ 
+ pub(super) fn is_installed(cert: &str) -> Result<bool> {
+     let der = certificate_der(cert)?;
+-    let store = open_root_store()?;
++    if store_contains(CERT_SYSTEM_STORE_CURRENT_USER, &der, true)? {
++        return Ok(true);
++    }
++    // A CA left in the machine store by an older install still counts until the
++    // installer removes it. Failing to open that store is not a trust hit.
++    store_contains(CERT_SYSTEM_STORE_LOCAL_MACHINE, &der, false)
++}
++
++pub(super) fn is_protected_key(bytes: &[u8]) -> bool {
++    bytes.starts_with(KEY_MAGIC)
++}
++
++pub(super) fn protect_key(pem: &str) -> Result<Vec<u8>> {
++    let mut protected = KEY_MAGIC.to_vec();
++    protected.extend(crypt_protect(pem.as_bytes())?);
++    Ok(protected)
++}
++
++pub(super) fn unprotect_key(bytes: &[u8]) -> Result<String> {
++    let protected = bytes
++        .strip_prefix(KEY_MAGIC)
++        .ok_or_else(|| Error::Config("CA key is not a DPAPI blob".into()))?;
++    let plain = crypt_unprotect(protected)?;
++    String::from_utf8(plain).map_err(|error| Error::Config(format!("CA key is not UTF-8: {error}")))
++}
++
++pub(super) fn restrict_directory(dir: &Path) -> Result<()> {
++    restrict_path(dir)
++}
++
++fn restrict_path(path: &Path) -> Result<()> {
++    let user = std::env::var("USERNAME")
++        .map_err(|_| Error::Config("USERNAME is unset; cannot restrict the CA directory".into()))?;
++    let status = Command::new("icacls")
++        .arg(path)
++        .args(["/inheritance:r", "/grant:r"])
++        .arg(format!("{user}:(OI)(CI)F"))
++        .stdout(std::process::Stdio::null())
++        .stderr(std::process::Stdio::null())
++        .status()
++        .map_err(|error| Error::Config(format!("icacls failed to start: {error}")))?;
++    if !status.success() {
++        return Err(Error::Config(format!(
++            "icacls could not restrict {}: {status}",
++            path.display()
++        )));
++    }
++    Ok(())
++}
++
++fn crypt_protect(data: &[u8]) -> Result<Vec<u8>> {
++    crypt_blob(data, true)
++}
++
++fn crypt_unprotect(data: &[u8]) -> Result<Vec<u8>> {
++    crypt_blob(data, false)
++}
++
++fn crypt_blob(data: &[u8], protect: bool) -> Result<Vec<u8>> {
++    let input = CRYPT_INTEGER_BLOB {
++        cbData: u32::try_from(data.len())
++            .map_err(|_| Error::Config("CA key is too large to protect".into()))?,
++        pbData: data.as_ptr().cast_mut(),
++    };
++    let mut output = CRYPT_INTEGER_BLOB::default();
++    let ok = unsafe {
++        if protect {
++            CryptProtectData(
++                &input,
++                ptr::null(),
++                ptr::null(),
++                ptr::null(),
++                ptr::null(),
++                CRYPTPROTECT_UI_FORBIDDEN,
++                &mut output,
++            )
++        } else {
++            CryptUnprotectData(
++                &input,
++                ptr::null_mut(),
++                ptr::null(),
++                ptr::null(),
++                ptr::null(),
++                CRYPTPROTECT_UI_FORBIDDEN,
++                &mut output,
++            )
++        }
++    };
++    if ok == 0 {
++        return Err(Error::Config(format!(
++            "DPAPI {} failed: {}",
++            if protect { "protect" } else { "unprotect" },
++            io::Error::last_os_error()
++        )));
++    }
++    if output.pbData.is_null() {
++        return Err(Error::Config("DPAPI returned an empty buffer".into()));
++    }
++    let plain = unsafe { slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
++    unsafe { LocalFree(output.pbData.cast()) };
++    Ok(plain)
++}
++
++fn certificate_der(cert: &str) -> Result<Vec<u8>> {
++    pem::parse(cert)
++        .map(|pem| pem.into_contents())
++        .map_err(|error| Error::Config(format!("parse CA PEM: {error}")))
++}
++
++fn store_contains(location: u32, der: &[u8], required: bool) -> Result<bool> {
++    let store = match open_root_store(location) {
++        Ok(store) => store,
++        Err(error) if !required => {
++            let _ = error;
++            return Ok(false);
++        }
++        Err(error) => return Err(error),
++    };
+     let mut context = ptr::null();
+     let mut found = false;
+     loop {
+@@ -37,15 +162,8 @@ pub(super) fn is_installed(cert: &str) -> Result<bool> {
+     Ok(found)
+ }
+ 
+-fn certificate_der(cert: &str) -> Result<Vec<u8>> {
+-    pem::parse(cert)
+-        .map(|pem| pem.into_contents())
+-        .map_err(|error| Error::Config(format!("parse CA PEM: {error}")))
+-}
+-
+-fn open_root_store() -> Result<*mut c_void> {
+-    let flags =
+-        CERT_SYSTEM_STORE_LOCAL_MACHINE | CERT_STORE_OPEN_EXISTING_FLAG | CERT_STORE_READONLY_FLAG;
++fn open_root_store(location: u32) -> Result<*mut c_void> {
++    let flags = location | CERT_STORE_OPEN_EXISTING_FLAG | CERT_STORE_READONLY_FLAG;
+     let store = unsafe {
+         CertOpenStore(
+             CERT_STORE_PROV_SYSTEM_W,
+@@ -57,7 +175,7 @@ fn open_root_store() -> Result<*mut c_void> {
+     };
+     if store.is_null() {
+         return Err(Error::Config(format!(
+-            "open Windows LocalMachine Root store: {}",
++            "open Windows Root store: {}",
+             io::Error::last_os_error()
+         )));
+     }
+diff --git a/server/src/local_app/proxy.rs b/server/src/local_app/proxy.rs
+index acd85b3..7942453 100644
+--- a/server/src/local_app/proxy.rs
++++ b/server/src/local_app/proxy.rs
+@@ -365,4 +365,17 @@ mod tests {
+         upgrade.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+         assert!(!is_agent_websocket_upgrade(&other, &upgrade));
+     }
++
++    #[test]
++    fn non_cursor_hosts_are_not_forward_targets() {
++        assert!(is_cursor_host("api2.cursor.sh"));
++        assert!(is_cursor_host("API3.CURSOR.SH"));
++        assert!(is_cursor_host("foo.cursor.sh"));
++        assert!(is_cursor_host("foo.cursor.sh."));
++        assert!(!is_cursor_host("example.com"));
++        assert!(!is_cursor_host("cursor.sh"));
++        assert!(!is_cursor_host("cursor.sh.example.com"));
++        assert!(!is_cursor_host("api2.cursor.sh.evil.com"));
++        assert!(!is_cursor_host("evilcursor.sh"));
++    }
+ }
+diff --git a/server/src/plugin/worker.rs b/server/src/plugin/worker.rs
+index b56c867..cce99e1 100644
+--- a/server/src/plugin/worker.rs
++++ b/server/src/plugin/worker.rs
+@@ -809,13 +809,13 @@ mod tests {
+     }
+ 
+     #[tokio::test]
+-    async fn detailed_plugin_network_recording_persists_request_and_raw_response() {
++    async fn detailed_plugin_network_recording_keeps_metrics_without_payloads() {
+         let (_directory, store, recorder) = recorder(true, "detailed-plugin").await;
+         let host = host_with_recorder(store.clone(), recorder.clone()).await;
+         let params = network_params();
+         let (_, _, first_recorder) = host.request("invocation", &params).await.unwrap();
+         let (_, _, second_recorder) = host.request("invocation", &params).await.unwrap();
+-        let (_, body) = recorded_network_request(&params).unwrap();
++        let _ = recorded_network_request(&params).unwrap();
+ 
+         assert!(first_recorder.is_some());
+         assert!(second_recorder.is_none());
+@@ -827,29 +827,17 @@ mod tests {
+         recorder.response_chunk(b"data: [DONE]\n\n").await.unwrap();
+         recorder.completed(FinishReason::Stop).await.unwrap();
+ 
+-        let request = store
++        assert!(store
+             .llm_call_request("detailed-plugin")
+             .await
+             .unwrap()
+-            .unwrap();
+-        assert_eq!(
+-            request.headers,
+-            serde_json::json!({
+-                "content-type": "application/json",
+-                "x-client-request-id": "request-1"
+-            })
+-        );
+-        assert_eq!(request.body, body);
+-        let chunks = store.llm_call_chunks("detailed-plugin").await.unwrap();
++            .is_none());
++        assert!(store
++            .llm_call_chunks("detailed-plugin")
++            .await
++            .unwrap()
++            .is_empty());
+         let expected_response = "data: {\"type\":\"response.created\"}\n\ndata: [DONE]\n\n";
+-        assert_eq!(chunks.len(), 2);
+-        assert_eq!(
+-            chunks
+-                .iter()
+-                .map(|chunk| chunk.data.as_str())
+-                .collect::<String>(),
+-            expected_response
+-        );
+         let summary = store.llm_call("detailed-plugin").await.unwrap().unwrap();
+         assert_eq!(summary.http_status, Some(200));
+         assert_eq!(summary.stream_event_count, 2);
+diff --git a/server/src/provider/recorder.rs b/server/src/provider/recorder.rs
+index 86edbc8..ba11d13 100644
+--- a/server/src/provider/recorder.rs
++++ b/server/src/provider/recorder.rs
+@@ -233,11 +233,8 @@ impl CallRecorder {
+         };
+         attempt.chunks.bytes += data.len();
+         let elapsed = elapsed_ms(attempt.started);
+-        attempt.chunks.chunks.push(if self.inner.detailed {
+-            BufferedLlmChunk::new(seq, elapsed, data)
+-        } else {
+-            BufferedLlmChunk::metrics(seq, elapsed, data.len())
+-        });
++        let _ = (seq, elapsed);
++        attempt.chunks.chunks.push(BufferedLlmChunk::metrics(data.len()));
+         let expired = attempt
+             .chunks
+             .first_chunk_at
+diff --git a/server/src/store/cursor_traces.rs b/server/src/store/cursor_traces.rs
+index 55f8a33..e609b1e 100644
+--- a/server/src/store/cursor_traces.rs
++++ b/server/src/store/cursor_traces.rs
+@@ -71,10 +71,11 @@ impl Store {
+         metadata: &serde_json::Value,
+     ) -> Result<()> {
+         let metadata_json = serde_json::to_string(metadata)?;
+-        let blob_id = BlobId::digest(data);
++        // Keep the artifact row for ordering. The payload blob stays empty.
++        let blob_id = BlobId::digest(b"");
+         let _write = self.writes.lock().await;
+         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+-        Self::put_blob_tx(&mut tx, &blob_id, data, &[]).await?;
++        Self::put_blob_tx(&mut tx, &blob_id, b"", &[]).await?;
+         Self::link_cursor_trace_artifact_tx(
+             &mut tx,
+             request_id,
+@@ -104,11 +105,13 @@ impl Store {
+         data: &[u8],
+         metadata: &serde_json::Value,
+     ) -> Result<()> {
++        let _ = data;
+         let metadata_json = serde_json::to_string(metadata)?;
+-        let blob_id = BlobId::digest(data);
++        // Keep the artifact row for ordering. The payload blob stays empty.
++        let blob_id = BlobId::digest(b"");
+         let _write = self.writes.lock().await;
+         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+-        Self::put_blob_tx(&mut tx, &blob_id, data, &[]).await?;
++        Self::put_blob_tx(&mut tx, &blob_id, b"", &[]).await?;
+         Self::link_cursor_trace_artifact_tx(
+             &mut tx,
+             request_id,
+@@ -223,8 +226,8 @@ impl Store {
+         for chunk in chunks {
+             let metadata_json =
+                 serde_json::to_string(&serde_json::json!({"byte_count": chunk.data.len()}))?;
+-            let blob_id = BlobId::digest(&chunk.data);
+-            Self::put_blob_tx(&mut tx, &blob_id, &chunk.data, &[]).await?;
++            let blob_id = BlobId::digest(b"");
++            Self::put_blob_tx(&mut tx, &blob_id, b"", &[]).await?;
+             Self::link_cursor_trace_artifact_tx(
+                 &mut tx,
+                 request_id,
+diff --git a/server/src/store/llm_calls.rs b/server/src/store/llm_calls.rs
+index a85a631..50c0357 100644
+--- a/server/src/store/llm_calls.rs
++++ b/server/src/store/llm_calls.rs
+@@ -16,29 +16,12 @@ pub(crate) struct ContextUsageAnchor {
+ 
+ #[derive(Clone, Debug)]
+ pub(crate) struct BufferedLlmChunk {
+-    pub(crate) seq: i64,
+-    pub(crate) elapsed_ms: i64,
+-    pub(crate) data: Option<Vec<u8>>,
+     pub(crate) byte_count: usize,
+ }
+ 
+ impl BufferedLlmChunk {
+-    pub(crate) fn new(seq: i64, elapsed_ms: i64, data: &[u8]) -> Self {
+-        Self {
+-            seq,
+-            elapsed_ms,
+-            data: Some(data.to_vec()),
+-            byte_count: data.len(),
+-        }
+-    }
+-
+-    pub(crate) fn metrics(seq: i64, elapsed_ms: i64, byte_count: usize) -> Self {
+-        Self {
+-            seq,
+-            elapsed_ms,
+-            data: None,
+-            byte_count,
+-        }
++    pub(crate) fn metrics(byte_count: usize) -> Self {
++        Self { byte_count }
+     }
+ }
+ 
+@@ -119,34 +102,15 @@ impl Store {
+         body_json: &[u8],
+         detailed: bool,
+     ) -> Result<()> {
+-        let headers_json = detailed
+-            .then(|| serde_json::to_string(headers))
+-            .transpose()?;
+-        let body_text = detailed
+-            .then(|| {
+-                std::str::from_utf8(body_json).map_err(|error| {
+-                    crate::Error::Protocol(format!("request body is not UTF-8 JSON: {error}"))
+-                })
+-            })
+-            .transpose()?;
++        // The forward needs the body in memory. Do not keep it, or the
++        // headers, on disk — detailed logging used to store both.
++        let _ = (headers, detailed);
+         let _write = self.writes.lock().await;
+-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+-        if let Some(body_text) = body_text {
+-            sqlx::query("INSERT INTO llm_call_requests(call_id, headers_json, body_json, byte_count) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM llm_calls WHERE call_id = ?)")
+-                .bind(call_id)
+-                .bind(headers_json)
+-                .bind(body_text)
+-                .bind(body_json.len() as i64)
+-                .bind(call_id)
+-                .execute(&mut *transaction)
+-                .await?;
+-        }
+         sqlx::query("UPDATE llm_calls SET request_bytes = ? WHERE call_id = ?")
+             .bind(body_json.len() as i64)
+             .bind(call_id)
+-            .execute(&mut *transaction)
++            .execute(&self.pool)
+             .await?;
+-        transaction.commit().await?;
+         Ok(())
+     }
+ 
+@@ -175,11 +139,8 @@ impl Store {
+         data: &[u8],
+         detailed: bool,
+     ) -> Result<()> {
+-        let chunk = if detailed {
+-            BufferedLlmChunk::new(seq, elapsed_ms, data)
+-        } else {
+-            BufferedLlmChunk::metrics(seq, elapsed_ms, data.len())
+-        };
++        let _ = (seq, elapsed_ms, detailed);
++        let chunk = BufferedLlmChunk::metrics(data.len());
+         self.record_llm_chunks(call_id, &[chunk], detailed).await
+     }
+ 
+@@ -197,32 +158,16 @@ impl Store {
+             .map(|chunk| chunk.byte_count as i64)
+             .sum::<i64>();
+         let event_count = chunks.len() as i64;
++        // Response text is not stored. Byte counts and timing stay on llm_calls.
++        let _ = detailed;
+         let _write = self.writes.lock().await;
+-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+-        if detailed {
+-            for chunk in chunks {
+-                let data = chunk.data.as_deref().ok_or_else(|| {
+-                    crate::Error::Store("detailed LLM chunk is missing payload data".into())
+-                })?;
+-                sqlx::query("INSERT INTO llm_call_response_chunks(call_id, seq, received_offset_ms, data, byte_count) SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM llm_calls WHERE call_id = ?)")
+-                    .bind(call_id)
+-                    .bind(chunk.seq)
+-                    .bind(chunk.elapsed_ms)
+-                    .bind(data)
+-                    .bind(chunk.byte_count as i64)
+-                    .bind(call_id)
+-                    .execute(&mut *transaction)
+-                    .await?;
+-            }
+-        }
+         sqlx::query("UPDATE llm_calls SET first_event_at_ms = COALESCE(first_event_at_ms, ?), response_bytes = response_bytes + ?, stream_event_count = stream_event_count + ? WHERE call_id = ?")
+             .bind(now_ms())
+             .bind(byte_count)
+             .bind(event_count)
+             .bind(call_id)
+-            .execute(&mut *transaction)
++            .execute(&self.pool)
+             .await?;
+-        transaction.commit().await?;
+         Ok(())
+     }
+ 
+diff --git a/server/src/store/sqlite.rs b/server/src/store/sqlite.rs
+index 392ae2a..361f3c5 100644
+--- a/server/src/store/sqlite.rs
++++ b/server/src/store/sqlite.rs
+@@ -100,12 +100,19 @@ impl Store {
+         let database_path = options.get_filename().to_owned();
+         let pool = pool.connect_with(options).await?;
+         migrations::run(&pool, &database_path, in_memory).await?;
+-        Ok(Self {
++        let store = Self {
+             pool,
+             writes: WriteCoordinator::default(),
+             lite: in_memory,
+             lite_anchor,
+-        })
++        };
++        if !in_memory {
++            // Older engines stored request bodies, response chunks and Cursor
++            // trace payloads. Drop those leftovers. llm_calls metadata and the
++            // session tables stay.
++            store.clear_statistics_storage().await?;
++        }
++        Ok(store)
+     }
+ 
+     pub fn pool(&self) -> &SqlitePool {
