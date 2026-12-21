@@ -1,10 +1,10 @@
 ﻿# Cursor
 
-这是一个可直接安装到 Magpie 的 Windows 插件（插件名就叫 **Cursor**，v0.0.6，自有版本）。它把 Magpie 的模型目录和本地 Agent 网关接入 Cursor / Grok Build（安装目录可能仍叫 Cursor），同时保留 Grok Build 自己的登录、官方模型和 Tab 补全路径。
+这是一个可直接安装到 Magpie 的 Windows 插件（插件名就叫 **Cursor**，v0.0.7，自有版本）。它把 Magpie 的模型目录和本地 Agent 网关接入 Cursor / Grok Build（安装目录可能仍叫 Cursor），同时保留 Grok Build 自己的登录、官方模型和 Tab 补全路径。
 
 - **不登录 Cursor 也能用**：只使用 Magpie 模型时，不需要 Cursor 账号或订阅；客户端拉取官方目录失败会回退到本地目录，不会把模型菜单变成空白。
 - **登录后显示 Cursor 模型**：默认合并官方目录与 Magpie 目录，Cursor 官方模型和 Auto 保留在菜单里，Magpie 模型追加在后。
-- **Windows 专用**：只发布 win32-x64 引擎（ARM64 通过 x64 模拟运行），安装器拒绝其他平台；原生引擎 0.2.50 随插件包分发，安装不依赖联网下载。
+- **Windows 专用**：只发布 win32-x64 引擎（ARM64 通过 x64 模拟运行），安装器拒绝其他平台；原生引擎 0.2.51 随插件包分发，安装不依赖联网下载。Magpie 模型的上下文菜单只用该模型自己的窗口，不再附带固定的 200K–1M 档，也不再显示为 Custom。
 
 ## 实现链路
 
@@ -65,7 +65,7 @@ node install.js uninstall
 
 - Windows x64（ARM64 以 x64 模拟方式运行）
 - 当前引擎已验证 Cursor / Grok Build `3.28.x–3.35.11`。更高版本不会被强制阻止，控制台会显示“未验证”，建议先做一次短对话和工具调用自检。
-- Cursor 私有协议变化或需要更新内置引擎时，从 `cursor-byok-enhanced` 的 `engine-0.2.49` 出发，应用本项目补丁（0.2.50：一条 assistant 消息允许多个 reasoning 签名），在 x99-t8d 上交叉编译 Windows x64，替换 `bin/win32-x64/cursor-magpie-bridge.exe` 并更新 `integrity.json` 的摘要。
+- Cursor 私有协议变化或需要更新内置引擎时，从 `cursor-byok-enhanced` 的 `engine-0.2.49` 出发，应用本项目补丁（0.2.51：多 reasoning 签名，以及上下文菜单只用模型自己的窗口），在 x99-t8d 上交叉编译 Windows x64，替换 `bin/win32-x64/cursor-magpie-bridge.exe` 并更新 `integrity.json` 的摘要。
 
 ## 本地验证
 
@@ -102,11 +102,11 @@ npm pack --dry-run
 
 ### 引擎来源与校验
 
-原生引擎来自 [kingchen95272025/cursor-byok-enhanced](https://github.com/kingchen95272025/cursor-byok-enhanced)（MIT，上游 [leookun/cursor-byok](https://github.com/leookun/cursor-byok)）。内置的 0.2.50 基于上游 `engine-0.2.49` + 本项目补丁 [engine-patches/0.2.50.patch](https://github.com/VincentLF0615/cursor/blob/master/engine-patches/0.2.50.patch)（多 reasoning 签名修复），二进制的 SHA-256 固定在 `integrity.json`，安装时校验；也可以按补丁从源码重新构建。引擎实现的是 Cursor 私有协议，开源不等于官方支持；不信任这个二进制时，请不要在连接桥接的情况下使用官方模型。
+原生引擎来自 [kingchen95272025/cursor-byok-enhanced](https://github.com/kingchen95272025/cursor-byok-enhanced)（MIT，上游 [leookun/cursor-byok](https://github.com/leookun/cursor-byok)）。内置的 0.2.51 基于上游 `engine-0.2.49` + 本项目补丁 [engine-patches/0.2.51.patch](https://github.com/VincentLF0615/cursor/blob/master/engine-patches/0.2.51.patch)（多 reasoning 签名，以及上下文菜单只用模型自己的窗口），二进制的 SHA-256 固定在 `integrity.json`，安装时校验；也可以按补丁从源码重新构建。引擎实现的是 Cursor 私有协议，开源不等于官方支持；不信任这个二进制时，请不要在连接桥接的情况下使用官方模型。
 
 ## 更新
 
-- 发布新版本时，在 GitHub 创建与 `package.json` 版本一致的 Release / tag（例如 `v0.0.6`）。
+- 发布新版本时，在 GitHub 创建与 `package.json` 版本一致的 Release / tag（例如 `v0.0.7`）。
 - 从 GitHub 安装的插件可以在桥接控制台点“检查更新 → 立即升级并重启”，或者运行 `magpie plugin update`。
 - 从本地目录安装的插件不会自动检查更新；需要重新从 GitHub 安装或手动覆盖本地目录。
 
@@ -116,8 +116,8 @@ npm pack --dry-run
 
 - [932633145/magpie-agent-cursor-bridge](https://github.com/932633145/magpie-agent-cursor-bridge)
 - [kingchen95272025/magpie-agent-cursor-bridge-enhanced](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced)
-- 原生引擎：[kingchen95272025/cursor-byok-enhanced](https://github.com/kingchen95272025/cursor-byok-enhanced) `engine-0.2.49` + 本项目引擎补丁（0.2.50）
+- 原生引擎：[kingchen95272025/cursor-byok-enhanced](https://github.com/kingchen95272025/cursor-byok-enhanced) `engine-0.2.49` + 本项目引擎补丁（0.2.51）
 
-相对上游的主要改动：仅支持 Windows、内置 Windows 引擎与离线安装、默认保留官方模型并支持免登录使用 Magpie 模型、Remote-SSH 远端 profile 同时导出大小写代理、引擎 0.2.50 修复长对话多 reasoning 签名。
+相对上游的主要改动：仅支持 Windows、内置 Windows 引擎与离线安装、默认保留官方模型并支持免登录使用 Magpie 模型、Remote-SSH 远端 profile 同时导出大小写代理、引擎 0.2.51 修复长对话多 reasoning 签名，并把 Magpie 模型的上下文档位改成模型自己的窗口。
 
 本项目与 Cursor / Anysphere、Magpie 官方均无隶属关系；Grok Build / Cursor 的私有协议可能随时变化，升级前请先看 `CHANGELOG.md`。详见 `LICENSE` 与 `THIRD_PARTY_NOTICES.md`。

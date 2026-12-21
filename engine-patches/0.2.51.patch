@@ -1,0 +1,259 @@
+diff --git a/server/src/bin/cursor-magpie-bridge.rs b/server/src/bin/cursor-magpie-bridge.rs
+index 29dab8a..f813ed7 100644
+--- a/server/src/bin/cursor-magpie-bridge.rs
++++ b/server/src/bin/cursor-magpie-bridge.rs
+@@ -111,7 +111,7 @@ fn catalogue(bytes: &[u8]) -> Result<BridgeCatalogue, Box<dyn std::error::Error>
+                 "group_name":"Magpie", "type": model_type, "base_url": c.gateway.trim_end_matches('/'),
+                 "api_key":c.key, "tooltip_data":format!("Magpie / {}",m.id), "model_id":m.id,
+                 "context_window_tokens":m.context.filter(|v| *v > 0),
+-                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.49"}
++                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.51"}
+             });
+             if let Some(endpoint) = openai_endpoint {
+                 value["openai_endpoint"] = json!(endpoint);
+@@ -182,11 +182,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
+     );
+     let argument = std::env::args().nth(1);
+     if argument.as_deref() == Some("--version") {
+-        println!("0.2.49");
++        println!("0.2.51");
+         return Ok(());
+     }
+     if argument.as_deref() == Some("--help") || argument.is_none() {
+-        println!("cursor-magpie-bridge 0.2.49\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
++        println!("cursor-magpie-bridge 0.2.51\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
+         return Ok(());
+     }
+     // A dedicated directory is mandatory: never open the desktop BYOK database.
+diff --git a/server/src/cursor/checkpoint/messages/decode.rs b/server/src/cursor/checkpoint/messages/decode.rs
+index a601212..dc6eca7 100644
+--- a/server/src/cursor/checkpoint/messages/decode.rs
++++ b/server/src/cursor/checkpoint/messages/decode.rs
+@@ -185,11 +185,11 @@ fn decode_assistant(value: &Value, internal_id: &str) -> Result<MessageContent>
+             Some("reasoning") => {
+                 thinking.push_str(part.get("text").and_then(Value::as_str).unwrap_or_default());
+                 if let Some(signature) = part.get("signature").and_then(Value::as_str) {
+-                    if replay_state.is_some() {
+-                        return Err(Error::Protocol(
+-                            "Cursor assistant has multiple reasoning signatures".into(),
+-                        ));
+-                    }
++                    // A long conversation can contain several signed reasoning
++                    // blocks in one assistant message (model switches or a
++                    // resumed tool round). The provider replay state is a single
++                    // envelope, so keep the most recent signature instead of
++                    // rejecting a history the client can still continue.
+                     replay_state = Some(decode_replay_state(signature)?);
+                 }
+             }
+@@ -257,3 +257,33 @@ fn required_string<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
+         .and_then(Value::as_str)
+         .ok_or_else(|| Error::Protocol(format!("Cursor message is missing {name}")))
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++
++    #[test]
++    fn multiple_reasoning_signatures_keep_the_last_one() {
++        let value = json!({
++            "content": [
++                {"type": "reasoning", "text": "first", "signature": "opaque-1"},
++                {"type": "reasoning", "text": "second", "signature": "opaque-2"},
++                {"type": "text", "text": "done"}
++            ]
++        });
++        let decoded =
++            decode_assistant(&value, "internal").expect("multiple signatures are accepted");
++        if let MessageContent::Assistant {
++            thinking,
++            replay_state,
++            ..
++        } = decoded
++        {
++            assert_eq!(thinking, "firstsecond");
++            assert!(replay_state.is_some());
++        } else {
++            panic!("assistant content expected");
++        }
++    }
++}
+diff --git a/server/src/cursor/services/model_catalog.rs b/server/src/cursor/services/model_catalog.rs
+index 84b0d55..bb8d8f4 100644
+--- a/server/src/cursor/services/model_catalog.rs
++++ b/server/src/cursor/services/model_catalog.rs
+@@ -18,7 +18,7 @@ use prost::Message;
+ use crate::{
+     api::cursor::proxy::{self, CursorProxy},
+     cursor::{protocol::proto::agent::v1 as agent, transport::TransportRegistry},
+-    model::{format_token_count, parse_token_count, ModelConfig},
++    model::{format_token_count, ModelConfig},
+     plugin::PluginModelDescriptor,
+     Error, Result,
+ };
+@@ -295,20 +295,34 @@ fn variant_string(name: &str, context: &str, effort: Option<&str>, fast: bool) -
+ }
+ 
+ fn context_options(context_window_tokens: Option<u64>) -> Vec<(String, String)> {
+-    let mut contexts = CONTEXTS
++    // A declared window is the only tier. The shared 200K-1M menu is only the
++    // fallback for a plugin model that does not declare one, and a window that
++    // is not one of those five numbers is no longer labeled Custom.
++    if let Some(tokens) = context_window_tokens.filter(|tokens| *tokens > 0) {
++        return vec![(tokens.to_string(), context_tier_label(tokens))];
++    }
++    CONTEXTS
+         .into_iter()
+         .map(|(value, display_name)| (value.to_owned(), display_name.to_owned()))
+-        .collect::<Vec<_>>();
+-    if let Some(tokens) = context_window_tokens {
+-        let value = tokens.to_string();
+-        let duplicate = contexts
+-            .iter()
+-            .any(|(existing, _)| parse_token_count(existing) == Some(tokens));
+-        if !duplicate {
+-            contexts.push((value, format!("{} (Custom)", format_token_count(tokens))));
++        .collect()
++}
++
++/// Compact name for a round thousand or million. Anything else keeps the exact
++/// count, so 1,048,576 stays distinct from the 1,000,000 preset called 1M.
++fn context_tier_label(tokens: u64) -> String {
++    let compact = format_token_count(tokens);
++    if !compact.chars().all(|ch| ch.is_ascii_digit()) {
++        return compact;
++    }
++    let raw = tokens.to_string();
++    let mut grouped = String::new();
++    for (index, ch) in raw.chars().rev().enumerate() {
++        if index > 0 && index % 3 == 0 {
++            grouped.push(',');
+         }
++        grouped.push(ch);
+     }
+-    contexts
++    grouped.chars().rev().collect()
+ }
+ 
+ /// Restrict a dedicated bridge to its own provider catalogue.
+@@ -1022,6 +1036,10 @@ fn model_variants(
+     } else {
+         &[None]
+     };
++    let default_context = contexts
++        .first()
++        .map(|(value, _)| value.as_str())
++        .unwrap_or(DEFAULT_CONTEXT);
+     let mut variants = Vec::with_capacity(contexts.len() * efforts.len() * 2);
+     for (context, context_name) in contexts {
+         for effort in efforts {
+@@ -1032,6 +1050,7 @@ fn model_variants(
+                     tooltip,
+                     context,
+                     context_name,
++                    default_context,
+                     *effort,
+                     fast,
+                 ));
+@@ -1047,11 +1066,12 @@ fn model_variant(
+     tooltip: &TooltipData,
+     context: &str,
+     context_name: &str,
++    default_context: &str,
+     effort: Option<(&str, &str)>,
+     fast: bool,
+ ) -> ModelVariant {
+     let mut suffix = Vec::with_capacity(3);
+-    if context != DEFAULT_CONTEXT {
++    if context != default_context {
+         suffix.push(context_name);
+     }
+     if let Some((_, effort_name)) = effort {
+@@ -1069,7 +1089,7 @@ fn model_variant(
+         )
+     };
+     let is_default =
+-        context == DEFAULT_CONTEXT && !fast && effort.is_none_or(|(effort, _)| effort == "high");
++        context == default_context && !fast && effort.is_none_or(|(effort, _)| effort == "high");
+     let mut parameter_values = vec![ModelParameterValue {
+         id: "context".into(),
+         value: context.into(),
+@@ -1666,4 +1686,76 @@ mod tests {
+         corrupted[5] = 2;
+         assert!(decode_cached_catalogue(&corrupted).is_none());
+     }
++
++    #[test]
++    fn declared_context_is_its_own_tier() {
++        let mut spec = model();
++        spec.context_window_tokens = Some(1_048_576);
++        let available = available_model(&spec);
++        assert_eq!(
++            context_parameter(&available),
++            vec![("1048576".to_owned(), "1,048,576".to_owned())]
++        );
++        assert!(available.variants.iter().all(|variant| {
++            variant
++                .parameter_values
++                .iter()
++                .any(|value| value.id == "context" && value.value == "1048576")
++        }));
++        let default_variant = available
++            .variants
++            .iter()
++            .find(|variant| variant.is_default_non_max_config == Some(true))
++            .expect("the model window is the default tier");
++        assert!(default_variant.display_name.contains("High"));
++        assert!(!default_variant.display_name.contains("1,048,576"));
++    }
++
++    #[test]
++    fn round_counts_use_a_compact_context_tier() {
++        let cases = [
++            (1_000_000, "1000000", "1M"),
++            (256_000, "256000", "256K"),
++            (500_000, "500000", "500K"),
++            (262_144, "262144", "262,144"),
++        ];
++        for (tokens, value, label) in cases {
++            let mut spec = model();
++            spec.context_window_tokens = Some(tokens);
++            assert_eq!(
++                context_parameter(&available_model(&spec)),
++                vec![(value.to_owned(), label.to_owned())],
++                "{tokens}"
++            );
++        }
++    }
++
++    #[test]
++    fn undeclared_context_keeps_shared_tiers() {
++        assert_eq!(context_options(None).len(), CONTEXTS.len());
++        assert_eq!(context_options(None)[0].0, "200k");
++        assert!(context_options(Some(0)).iter().any(|(value, _)| value == "200k"));
++    }
++
++    fn context_parameter(model: &AvailableModel) -> Vec<(String, String)> {
++        model
++            .parameter_definitions
++            .iter()
++            .find(|parameter| parameter.id == "context")
++            .and_then(|parameter| parameter.parameter_type.as_ref())
++            .and_then(|kind| kind.enum_parameter.as_ref())
++            .map(|parameter| {
++                parameter
++                    .values
++                    .iter()
++                    .map(|value| {
++                        (
++                            value.value.clone(),
++                            value.display_name.clone().unwrap_or_default(),
++                        )
++                    })
++                    .collect()
++            })
++            .unwrap_or_default()
++    }
+ }

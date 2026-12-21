@@ -78,7 +78,7 @@ test('fresh machines generate distinct CAs without a BYOK install, database or t
 test('package metadata pins the Windows engine',()=>{
  const integrity=JSON.parse(fs.readFileSync(path.join(source,'integrity.json'),'utf8'));
  assert.equal(integrity.version,version);
- assert.equal(integrity.engineVersion,'0.2.50');
+ assert.equal(integrity.engineVersion,'0.2.51');
  // Every platform was rebuilt for this release, so no per-platform pin remains.
  assert.equal(integrity.platformEngineVersions,undefined);
  // This build is Windows-only: exactly one platform and no download fallback.
