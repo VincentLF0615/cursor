@@ -1,7 +1,7 @@
 {
-  "version": "0.0.8",
-  "engineVersion": "0.2.52",
+  "version": "0.0.9",
+  "engineVersion": "0.2.56-bridge.1",
   "platforms": {
-    "win32-x64": "53ddbd991ae0ae7f444aafabcb5f7e94812c8d238fd7a30d48dac417263fd290"
+    "win32-x64": "7e9b01b85fde7add45436f9dc3c3273ff1a9ab1fa0f39940efc22903ffee8e60"
   }
 }

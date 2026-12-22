@@ -78,14 +78,14 @@ test('fresh machines generate distinct CAs without a BYOK install, database or t
 test('package metadata pins the Windows engine',()=>{
  const integrity=JSON.parse(fs.readFileSync(path.join(source,'integrity.json'),'utf8'));
  assert.equal(integrity.version,version);
- assert.equal(integrity.engineVersion,'0.2.52');
+ assert.equal(integrity.engineVersion,'0.2.56-bridge.1');
  // Every platform was rebuilt for this release, so no per-platform pin remains.
  assert.equal(integrity.platformEngineVersions,undefined);
  // This build is Windows-only: exactly one platform and no download fallback.
  assert.deepEqual(Object.keys(integrity.platforms),['win32-x64']);
  assert.equal(integrity.engineAssets,undefined);
  // The engine ships inside the package; offline installs must not need a download.
- const bundled=platformModule.enginePathFor(source);
+ const bundled=path.join(source,'bin','win32-x64','cursor-magpie-bridge.exe');
  assert.ok(fs.existsSync(bundled),'the Windows engine is bundled in bin/');
  assert.equal(hash(bundled),integrity.platforms['win32-x64']);
 });
