@@ -1,0 +1,1819 @@
+diff --git a/server/migrations/0013_model_presets.sql b/server/migrations/0013_model_presets.sql
+new file mode 100644
+index 0000000..e319df3
+--- /dev/null
++++ b/server/migrations/0013_model_presets.sql
+@@ -0,0 +1,22 @@
++-- Per-model default variant presets. NULL keeps the computed default (context
++-- follows the declared window, effort "high"). Existing calls seed effort below.
++ALTER TABLE model_configs ADD COLUMN preset_context TEXT;
++ALTER TABLE model_configs ADD COLUMN preset_effort TEXT;
++
++-- Seed the preference from the last request made before this upgrade. Catalogue
++-- refreshes detach llm_calls.model_hash, so the durable model_id is the join key.
++UPDATE model_configs
++SET preset_effort = (
++    SELECT llm_calls.reasoning_effort
++    FROM llm_calls
++    WHERE llm_calls.model_id = model_configs.model_id
++      AND llm_calls.reasoning_effort IS NOT NULL
++    ORDER BY llm_calls.created_at_ms DESC, llm_calls.rowid DESC
++    LIMIT 1
++)
++WHERE preset_effort IS NULL
++  AND EXISTS (
++    SELECT 1 FROM llm_calls
++    WHERE llm_calls.model_id = model_configs.model_id
++      AND llm_calls.reasoning_effort IS NOT NULL
++  );
+diff --git a/server/src/bin/cursor-magpie-bridge.rs b/server/src/bin/cursor-magpie-bridge.rs
+index e5f62cd..51eb022 100644
+--- a/server/src/bin/cursor-magpie-bridge.rs
++++ b/server/src/bin/cursor-magpie-bridge.rs
+@@ -56,6 +56,20 @@ struct BridgeModel {
+     // providers stay distinguishable.
+     #[serde(default)]
+     alias: bool,
++    // Per-model default Context/Effort preset from the bridge console
++    // (`bridge-settings.json` `modelPresets`). Present (even when a field is
++    // empty) so an explicit clear is distinguishable from an older catalogue
++    // that predates presets and must keep the stored preset.
++    #[serde(default)]
++    preset: Option<BridgePreset>,
++}
++
++#[derive(Deserialize)]
++struct BridgePreset {
++    #[serde(default)]
++    context: String,
++    #[serde(default)]
++    effort: String,
+ }
+ 
+ /// Default Cursor label for a Magpie model: keep the whole "model · provider"
+@@ -136,7 +150,7 @@ fn catalogue(bytes: &[u8]) -> Result<BridgeCatalogue, Box<dyn std::error::Error>
+                 "group_name":"Magpie", "type": model_type, "base_url": c.gateway.trim_end_matches('/'),
+                 "api_key":c.key, "tooltip_data":format!("Magpie / {}",m.id), "model_id":m.id,
+                 "context_window_tokens":m.context.filter(|v| *v > 0),
+-                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.56"}
++                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.56-bridge.2"}
+             });
+             if let Some(endpoint) = openai_endpoint {
+                 value["openai_endpoint"] = json!(endpoint);
+@@ -146,6 +160,12 @@ fn catalogue(bytes: &[u8]) -> Result<BridgeCatalogue, Box<dyn std::error::Error>
+                 // bridge must only forward what the Cursor request asked for.
+                 value["anthropic_thinking_effort"] = json!("none");
+             }
++            if let Some(preset) = m.preset.as_ref() {
++                // Always send both keys: an empty string tells the engine to
++                // clear the stored preset while an absent `preset` keeps it.
++                value["preset_context"] = json!(preset.context.trim());
++                value["preset_effort"] = json!(preset.effort.trim());
++            }
+             Ok(serde_json::from_value(value)?)
+         })
+         .collect::<Result<Vec<_>, _>>()?;
+@@ -207,11 +227,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
+     );
+     let argument = std::env::args().nth(1);
+     if argument.as_deref() == Some("--version") {
+-        println!("0.2.56");
++        println!("0.2.56-bridge.2");
+         return Ok(());
+     }
+     if argument.as_deref() == Some("--help") || argument.is_none() {
+-        println!("cursor-magpie-bridge 0.2.56\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
++        println!("cursor-magpie-bridge 0.2.56-bridge.2\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
+         return Ok(());
+     }
+     // A dedicated directory is mandatory: never open the desktop BYOK database.
+@@ -237,7 +257,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
+         .and_then(|connection| connection.auto_review)
+         .unwrap_or_default();
+     let BridgeCatalogue {
+-        inputs,
++        mut inputs,
+         default_model_hash,
+     } = catalogue(&contents)?;
+     let root = config::managed_data_dir()?;
+@@ -246,6 +266,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
+     } else {
+         Store::connect(&format!("sqlite://{}", root.join("bridge.db").display())).await?
+     };
++    if lite {
++        match Store::saved_model_effort_presets().await {
++            Ok(presets) => {
++                for input in &mut inputs {
++                    if input.preset_effort.is_some() {
++                        continue;
++                    }
++                    if let Ok(hash) = cursor_server::model::model_hash(input) {
++                        input.preset_effort = presets.get(&hash).cloned();
++                    }
++                }
++            }
++            Err(error) => tracing::warn!(%error, "failed to restore model reasoning efforts"),
++        }
++    }
+     store
+         .set_bridge_default_model_hash(default_model_hash.as_deref())
+         .await?;
+@@ -395,6 +430,25 @@ mod tests {
+         assert_eq!(parsed.inputs[0].base_url, "http://127.0.0.1:3425/v1");
+         assert_eq!(parsed.inputs[0].api_key, "test-only");
+     }
++    #[test]
++    fn catalogue_passes_model_presets_and_keeps_absent_presets_unset() {
++        let mut c = config();
++        c["models"] = json!([
++            {"id": "p/a", "name": "A", "preset": {"context": "1m", "effort": "medium"}},
++            {"id": "p/b", "name": "B"},
++            {"id": "p/c", "name": "C", "preset": {"context": "", "effort": ""}}
++        ]);
++        let parsed = catalogue(&serde_json::to_vec(&c).unwrap()).unwrap();
++        assert_eq!(parsed.inputs[0].preset_context.as_deref(), Some("1m"));
++        assert_eq!(parsed.inputs[0].preset_effort.as_deref(), Some("medium"));
++        // Absent preset: the engine preserves whatever the store already has.
++        assert_eq!(parsed.inputs[1].preset_context, None);
++        assert_eq!(parsed.inputs[1].preset_effort, None);
++        // Explicit empty strings mean "clear".
++        assert_eq!(parsed.inputs[2].preset_context.as_deref(), Some(""));
++        assert_eq!(parsed.inputs[2].preset_effort.as_deref(), Some(""));
++    }
++
+     #[test]
+     fn renaming_display_name_preserves_model_identity() {
+         let mut first = config();
+diff --git a/server/src/cursor/checkpoint/messages/decode.rs b/server/src/cursor/checkpoint/messages/decode.rs
+index 7a1206b..446b862 100644
+--- a/server/src/cursor/checkpoint/messages/decode.rs
++++ b/server/src/cursor/checkpoint/messages/decode.rs
+@@ -168,7 +168,7 @@ fn decode_assistant(value: &Value, internal_id: &str) -> Result<MessageContent>
+     let mut text = String::new();
+     let mut thinking = String::new();
+     let mut calls = Vec::new();
+-    let mut replay_state = None;
++    let mut replay_state: Option<crate::model::ProviderReplayState> = None;
+     for part in value
+         .get("content")
+         .and_then(Value::as_array)
+@@ -182,12 +182,22 @@ fn decode_assistant(value: &Value, internal_id: &str) -> Result<MessageContent>
+             Some("reasoning") => {
+                 thinking.push_str(part.get("text").and_then(Value::as_str).unwrap_or_default());
+                 if let Some(signature) = part.get("signature").and_then(Value::as_str) {
+-                    if replay_state.is_some() {
+-                        return Err(Error::Protocol(
+-                            "Cursor assistant has multiple reasoning signatures".into(),
+-                        ));
++                    // Long or resumed conversations can hold several signed reasoning
++                    // blocks in one assistant message. Keep one structured provider
++                    // envelope (which holds the full replay items/blocks); plain
++                    // cursor_opaque signatures are never replayed by providers, so
++                    // any later signature must not displace an envelope.
++                    let candidate = decode_replay_state(signature)?;
++                    let keep_existing = match &replay_state {
++                        None => false,
++                        Some(state) => {
++                            state.provider_kind != "cursor_opaque"
++                                || candidate.provider_kind == "cursor_opaque"
++                        }
++                    };
++                    if !keep_existing {
++                        replay_state = Some(candidate);
+                     }
+-                    replay_state = Some(decode_replay_state(signature)?);
+                 }
+             }
+             Some("tool-call") => calls.push(ToolCallContent {
+@@ -564,3 +574,81 @@ fn image_attachment_error(
+         image_encoding: Some(encoding),
+     }
+ }
++
++#[cfg(test)]
++mod reasoning_signature_tests {
++    use super::*;
++    use serde_json::json;
++
++    fn envelope_signature(provider_kind: &str) -> String {
++        let envelope = json!({
++            "provider_kind": provider_kind,
++            "value": {"items": [{"type": "reasoning", "id": "rs_1"}]}
++        });
++        format!(
++            "{}{}",
++            REPLAY_ENVELOPE_PREFIX,
++            STANDARD.encode(serde_json::to_vec(&envelope).unwrap())
++        )
++    }
++
++    fn decode_parts(content: Value) -> MessageContent {
++        let value = json!({"content": content});
++        decode_assistant(&value, "internal").expect("multiple signatures are accepted")
++    }
++
++    #[test]
++    fn multiple_opaque_signatures_are_accepted() {
++        let decoded = decode_parts(json!([
++            {"type": "reasoning", "text": "first", "signature": "opaque-1"},
++            {"type": "reasoning", "text": "second", "signature": "opaque-2"},
++            {"type": "text", "text": "done"}
++        ]));
++        if let MessageContent::Assistant {
++            thinking,
++            replay_state,
++            ..
++        } = decoded
++        {
++            assert_eq!(thinking, "firstsecond");
++            let state = replay_state.expect("one opaque state is kept");
++            assert_eq!(state.provider_kind, "cursor_opaque");
++            assert_eq!(state.value, Value::String("opaque-1".into()));
++        } else {
++            panic!("assistant content expected");
++        }
++    }
++
++    #[test]
++    fn structured_envelope_is_not_replaced_by_later_opaque_signature() {
++        let signature = envelope_signature("openai_responses");
++        let decoded = decode_parts(json!([
++            {"type": "reasoning", "text": "one", "signature": signature},
++            {"type": "reasoning", "text": "two", "signature": "opaque-2"}
++        ]));
++        if let MessageContent::Assistant { replay_state, .. } = decoded {
++            let state = replay_state.expect("envelope retained");
++            assert_eq!(state.provider_kind, "openai_responses");
++            assert!(state.value.get("items").is_some());
++        } else {
++            panic!("assistant content expected");
++        }
++    }
++
++    #[test]
++    fn structured_envelope_replaces_earlier_opaque_signature() {
++        let signature = envelope_signature("anthropic");
++        let decoded = decode_parts(json!([
++            {"type": "reasoning", "text": "one", "signature": "opaque-1"},
++            {"type": "reasoning", "text": "two", "signature": signature}
++        ]));
++        if let MessageContent::Assistant { replay_state, .. } = decoded {
++            assert_eq!(
++                replay_state.expect("envelope kept").provider_kind,
++                "anthropic"
++            );
++        } else {
++            panic!("assistant content expected");
++        }
++    }
++}
+diff --git a/server/src/cursor/services/model_catalog.rs b/server/src/cursor/services/model_catalog.rs
+index e25e77a..1950028 100644
+--- a/server/src/cursor/services/model_catalog.rs
++++ b/server/src/cursor/services/model_catalog.rs
+@@ -18,7 +18,10 @@ use prost::Message;
+ use crate::{
+     api::cursor::proxy::{self, CursorProxy},
+     cursor::{protocol::proto::agent::v1 as agent, transport::TransportRegistry},
+-    model::{format_token_count, parse_token_count, ModelConfig},
++    model::{
++        format_token_count, parse_token_count, ModelConfig, DEFAULT_REASONING_EFFORT,
++        REASONING_EFFORTS, STANDARD_CONTEXT_VALUES,
++    },
+     plugin::PluginModelDescriptor,
+     Error, Result,
+ };
+@@ -274,18 +277,18 @@ struct DefaultModelNudgeDataResponse {
+ const CLI_LOCAL_MODEL_API_KEY: &str = "cursor-byok-local";
+ 
+ const CONTEXTS: [(&str, &str); 5] = [
+-    ("200k", "200K"),
+-    ("356k", "356K"),
+-    ("500k", "500K"),
+-    ("800k", "800K"),
+-    ("1m", "1M"),
++    (STANDARD_CONTEXT_VALUES[0], "200K"),
++    (STANDARD_CONTEXT_VALUES[1], "356K"),
++    (STANDARD_CONTEXT_VALUES[2], "500K"),
++    (STANDARD_CONTEXT_VALUES[3], "800K"),
++    (STANDARD_CONTEXT_VALUES[4], "1M"),
+ ];
+ const EFFORTS: [(&str, &str); 5] = [
+-    ("low", "Low"),
+-    ("medium", "Medium"),
+-    ("high", "High"),
+-    ("xhigh", "Extra High"),
+-    ("max", "Max"),
++    (REASONING_EFFORTS[0], "Low"),
++    (REASONING_EFFORTS[1], "Medium"),
++    (REASONING_EFFORTS[2], "High"),
++    (REASONING_EFFORTS[3], "Extra High"),
++    (REASONING_EFFORTS[4], "Max"),
+ ];
+ const DEFAULT_CONTEXT: &str = "200k";
+ 
+@@ -935,7 +938,39 @@ fn unary_payload(body: &Bytes) -> Result<(bool, Bytes)> {
+ 
+ fn available_model(model: &ModelConfig, aliases: &[String]) -> AvailableModel {
+     let contexts = context_options(model.context_window_tokens);
+-    let default_context = default_context_value(model.context_window_tokens);
++    let declared_default_context = default_context_value(model.context_window_tokens);
++    // Console presets pick the default variant. A preset the current catalogue
++    // no longer offers (for example a numeric context whose declared window
++    // changed after an update) falls back to the computed default with a
++    // warning instead of failing or silently keeping a dead option.
++    let default_context = match model.preset_context.as_deref() {
++        Some(value) if contexts.iter().any(|(candidate, _)| candidate == value) => value.to_owned(),
++        Some(value) => {
++            tracing::warn!(
++                model_id = %model.model_id,
++                field = "context",
++                preset = %value,
++                fallback = %declared_default_context,
++                "model preset is not supported by the current catalogue; using the default"
++            );
++            declared_default_context
++        }
++        None => declared_default_context,
++    };
++    let default_effort = match model.preset_effort.as_deref() {
++        Some(value) if EFFORTS.iter().any(|(candidate, _)| *candidate == value) => value,
++        Some(value) => {
++            tracing::warn!(
++                model_id = %model.model_id,
++                field = "effort",
++                preset = %value,
++                fallback = DEFAULT_REASONING_EFFORT,
++                "model preset is not supported by the current catalogue; using the default"
++            );
++            DEFAULT_REASONING_EFFORT
++        }
++        None => DEFAULT_REASONING_EFFORT,
++    };
+     let tooltip = model_tooltip(model);
+     let variants = model_variants(
+         &model.model_hash,
+@@ -944,6 +979,7 @@ fn available_model(model: &ModelConfig, aliases: &[String]) -> AvailableModel {
+         &contexts,
+         true,
+         &default_context,
++        default_effort,
+     );
+     let legacy_slugs = variants
+         .iter()
+@@ -1073,6 +1109,7 @@ fn model_variants(
+     contexts: &[(String, String)],
+     thinking: bool,
+     default_context: &str,
++    default_effort: &str,
+ ) -> Vec<ModelVariant> {
+     // 非思考模型没有 Effort 轴,变体网格只剩 Context × Fast。
+     let efforts: &[Option<(&str, &str)>] = if thinking {
+@@ -1098,6 +1135,7 @@ fn model_variants(
+                     *effort,
+                     fast,
+                     default_context,
++                    default_effort,
+                 ));
+             }
+         }
+@@ -1105,6 +1143,7 @@ fn model_variants(
+     variants
+ }
+ 
++#[allow(clippy::too_many_arguments)]
+ fn model_variant(
+     name: &str,
+     display_name: &str,
+@@ -1113,6 +1152,7 @@ fn model_variant(
+     effort: Option<(&str, &str)>,
+     fast: bool,
+     default_context: &str,
++    default_effort: &str,
+ ) -> ModelVariant {
+     let (context, context_name) = context;
+     let mut suffix = Vec::with_capacity(3);
+@@ -1133,8 +1173,9 @@ fn model_variant(
+             "{display_name} <span style=\"color: var(--cursor-text-tertiary);\">{suffix}</span>"
+         )
+     };
+-    let is_default =
+-        context == default_context && !fast && effort.is_none_or(|(effort, _)| effort == "high");
++    let is_default = context == default_context
++        && !fast
++        && effort.is_none_or(|(effort, _)| effort == default_effort);
+     let mut parameter_values = vec![ModelParameterValue {
+         id: "context".into(),
+         value: context.into(),
+@@ -1192,6 +1233,7 @@ fn available_plugin_model(model: &PluginModelDescriptor) -> AvailableModel {
+         &contexts,
+         true,
+         DEFAULT_CONTEXT,
++        DEFAULT_REASONING_EFFORT,
+     );
+     let legacy_slugs = variants
+         .iter()
+@@ -1295,6 +1337,8 @@ mod tests {
+             anthropic_max_tokens: None,
+             anthropic_thinking_effort: None,
+             thinking_budget_tokens: None,
++            preset_context: None,
++            preset_effort: None,
+             created_at_ms: 0,
+             updated_at_ms: 0,
+         }
+@@ -1898,4 +1942,75 @@ mod tests {
+         corrupted[5] = 2;
+         assert!(decode_cached_catalogue(&corrupted).is_none());
+     }
++
++    #[test]
++    fn console_presets_become_the_default_variant_with_supported_fallback() {
++        let declared = ModelConfig {
++            context_window_tokens: Some(1_000_000),
++            preset_context: Some("200k".into()),
++            preset_effort: Some("medium".into()),
++            ..model()
++        };
++        let available = available_model(&declared, &[]);
++        let defaults = available
++            .variants
++            .iter()
++            .filter(|variant| variant.is_default_max_config == Some(true))
++            .collect::<Vec<_>>();
++        assert_eq!(defaults.len(), 1);
++        let default = defaults[0];
++        assert_eq!(variant_value(default, "context"), Some("200k"));
++        assert_eq!(variant_value(default, "reasoning"), Some("medium"));
++        assert_eq!(variant_value(default, "fast"), Some("false"));
++        assert_eq!(default.is_default_non_max_config, Some(true));
++        assert_eq!(
++            default.variant_string_representation.as_deref(),
++            Some("local-model-hash[context=200k,reasoning=medium,fast=false]")
++        );
++        // The computed default (declared window + high) is no longer preferred.
++        let computed = available
++            .variants
++            .iter()
++            .find(|variant| {
++                variant_value(variant, "context") == Some("1m")
++                    && variant_value(variant, "reasoning") == Some("high")
++                    && variant_value(variant, "fast") == Some("false")
++            })
++            .expect("computed default variant stays selectable");
++        assert_eq!(computed.is_default_max_config, None);
++        assert_eq!(computed.is_default_non_max_config, None);
++
++        // A preset the catalogue no longer offers falls back to the computed
++        // default instead of producing a dead default variant.
++        let stale = ModelConfig {
++            context_window_tokens: Some(1_000_000),
++            preset_context: Some("128000".into()),
++            preset_effort: Some("turbo".into()),
++            ..model()
++        };
++        let available = available_model(&stale, &[]);
++        let default = available
++            .variants
++            .iter()
++            .find(|variant| variant.is_default_max_config == Some(true))
++            .expect("fallback default variant");
++        assert_eq!(variant_value(default, "context"), Some("1m"));
++        assert_eq!(variant_value(default, "reasoning"), Some("high"));
++
++        // A custom declared window makes its numeric value a supported preset.
++        let numeric = ModelConfig {
++            context_window_tokens: Some(128_000),
++            preset_context: Some("128000".into()),
++            preset_effort: None,
++            ..model()
++        };
++        let available = available_model(&numeric, &[]);
++        let default = available
++            .variants
++            .iter()
++            .find(|variant| variant.is_default_max_config == Some(true))
++            .expect("numeric preset default variant");
++        assert_eq!(variant_value(default, "context"), Some("128000"));
++        assert_eq!(variant_value(default, "reasoning"), Some("high"));
++    }
+ }
+diff --git a/server/src/cursor/tools/mod.rs b/server/src/cursor/tools/mod.rs
+index 215d846..7b9e040 100644
+--- a/server/src/cursor/tools/mod.rs
++++ b/server/src/cursor/tools/mod.rs
+@@ -618,6 +618,8 @@ mod tests {
+                 anthropic_max_tokens: None,
+                 anthropic_thinking_effort: None,
+                 thinking_budget_tokens: None,
++                preset_context: None,
++                preset_effort: None,
+             }])
+             .await
+             .unwrap();
+diff --git a/server/src/local_app/ca/mod.rs b/server/src/local_app/ca/mod.rs
+index b6f8d92..72cd59c 100644
+--- a/server/src/local_app/ca/mod.rs
++++ b/server/src/local_app/ca/mod.rs
+@@ -46,9 +46,14 @@ impl CaManager {
+         self.dir.join("ca.key")
+     }
+ 
++    fn read_key_pem(&self) -> std::io::Result<String> {
++        let bytes = fs::read(self.key_path())?;
++        read_stored_key(&self.dir, &self.key_path(), &bytes)
++    }
++
+     pub fn state(&self) -> Result<CaState> {
+         let cert = fs::read_to_string(self.cert_path());
+-        let key = fs::read_to_string(self.key_path());
++        let key = self.read_key_pem();
+         match (cert, key) {
+             (Err(cert_error), Err(key_error))
+                 if cert_error.kind() == std::io::ErrorKind::NotFound
+@@ -72,7 +77,9 @@ impl CaManager {
+ 
+     pub fn load(&self) -> Result<LoadedCa> {
+         let cert = fs::read_to_string(self.cert_path())?;
+-        let key = fs::read_to_string(self.key_path())?;
++        let key = self
++            .read_key_pem()
++            .map_err(|error| Error::Config(format!("read CA key: {error}")))?;
+         Ok(LoadedCa {
+             issuer: parse_issuer(&cert, &key)?,
+         })
+@@ -143,12 +150,54 @@ impl CaManager {
+         let cert = params
+             .self_signed(&key)
+             .map_err(|error| Error::Config(format!("generate CA certificate: {error}")))?;
+-        write_atomic(&self.key_path(), key.serialize_pem().as_bytes(), 0o600)?;
++        write_key(&self.dir, &self.key_path(), &key.serialize_pem())?;
+         write_atomic(&self.cert_path(), cert.pem().as_bytes(), 0o644)?;
+         Ok(())
+     }
+ }
+ 
++fn read_stored_key(
++    dir: &std::path::Path,
++    path: &std::path::Path,
++    bytes: &[u8],
++) -> std::io::Result<String> {
++    #[cfg(target_os = "windows")]
++    if windows::is_protected_key(bytes) {
++        return windows::unprotect_key(bytes).map_err(|error| {
++            std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
++        });
++    }
++    let pem = String::from_utf8(bytes.to_vec())
++        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
++    #[cfg(target_os = "windows")]
++    if pem.contains("PRIVATE KEY") {
++        write_key(dir, path, &pem)
++            .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error.to_string()))?;
++    }
++    #[cfg(not(target_os = "windows"))]
++    {
++        let _ = (dir, path);
++    }
++    Ok(pem)
++}
++
++fn write_key(dir: &std::path::Path, path: &std::path::Path, pem: &str) -> Result<()> {
++    #[cfg(target_os = "windows")]
++    {
++        // Restrict the directory first so the new key inherits that ACL.
++        // Applying (OI)(CI) to the file itself drops the user's own access.
++        windows::restrict_directory(dir)?;
++        let protected = windows::protect_key(pem)?;
++        write_atomic(path, &protected, 0o600)?;
++        return Ok(());
++    }
++    #[cfg(not(target_os = "windows"))]
++    {
++        let _ = dir;
++        write_atomic(path, pem.as_bytes(), 0o600)
++    }
++}
++
+ fn parse_issuer(cert: &str, key: &str) -> Result<Issuer<'static, KeyPair>> {
+     let key =
+         KeyPair::from_pem(key).map_err(|error| Error::Config(format!("parse CA key: {error}")))?;
+diff --git a/server/src/local_app/ca/windows.rs b/server/src/local_app/ca/windows.rs
+index 1c8a09e..198274a 100644
+--- a/server/src/local_app/ca/windows.rs
++++ b/server/src/local_app/ca/windows.rs
+@@ -1,20 +1,145 @@
+ //! Implements Windows-specific certificate authority integration.
+ //! Native Windows system root-store access without external command-line tools.
+ 
+-use std::{ffi::c_void, io, ptr, slice};
++use std::{ffi::c_void, io, path::Path, process::Command, ptr, slice};
+ 
+ use windows_sys::Win32::Security::Cryptography::{
+-    CertCloseStore, CertEnumCertificatesInStore, CertOpenStore, CERT_STORE_OPEN_EXISTING_FLAG,
+-    CERT_STORE_PROV_SYSTEM_W, CERT_STORE_READONLY_FLAG, CERT_SYSTEM_STORE_LOCAL_MACHINE,
++    CertCloseStore, CertEnumCertificatesInStore, CertOpenStore, CryptProtectData,
++    CryptUnprotectData, CERT_STORE_OPEN_EXISTING_FLAG, CERT_STORE_PROV_SYSTEM_W,
++    CERT_STORE_READONLY_FLAG, CERT_SYSTEM_STORE_CURRENT_USER, CERT_SYSTEM_STORE_LOCAL_MACHINE,
++    CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+ };
+ 
+ use crate::{Error, Result};
+ 
+ const ROOT_STORE: [u16; 5] = [b'R' as u16, b'O' as u16, b'O' as u16, b'T' as u16, 0];
++const KEY_MAGIC: &[u8] = b"CURDPAPI1";
++
++#[link(name = "kernel32")]
++extern "system" {
++    fn LocalFree(hmem: *mut c_void) -> *mut c_void;
++}
+ 
+ pub(super) fn is_installed(cert: &str) -> Result<bool> {
+     let der = certificate_der(cert)?;
+-    let store = open_root_store()?;
++    if store_contains(CERT_SYSTEM_STORE_CURRENT_USER, &der, true)? {
++        return Ok(true);
++    }
++    // A CA left in the machine store by an older install still counts until the
++    // installer removes it. Failing to open that store is not a trust hit.
++    store_contains(CERT_SYSTEM_STORE_LOCAL_MACHINE, &der, false)
++}
++
++pub(super) fn is_protected_key(bytes: &[u8]) -> bool {
++    bytes.starts_with(KEY_MAGIC)
++}
++
++pub(super) fn protect_key(pem: &str) -> Result<Vec<u8>> {
++    let mut protected = KEY_MAGIC.to_vec();
++    protected.extend(crypt_protect(pem.as_bytes())?);
++    Ok(protected)
++}
++
++pub(super) fn unprotect_key(bytes: &[u8]) -> Result<String> {
++    let protected = bytes
++        .strip_prefix(KEY_MAGIC)
++        .ok_or_else(|| Error::Config("CA key is not a DPAPI blob".into()))?;
++    let plain = crypt_unprotect(protected)?;
++    String::from_utf8(plain).map_err(|error| Error::Config(format!("CA key is not UTF-8: {error}")))
++}
++
++pub(super) fn restrict_directory(dir: &Path) -> Result<()> {
++    restrict_path(dir)
++}
++
++fn restrict_path(path: &Path) -> Result<()> {
++    let user = std::env::var("USERNAME")
++        .map_err(|_| Error::Config("USERNAME is unset; cannot restrict the CA directory".into()))?;
++    let status = Command::new("icacls")
++        .arg(path)
++        .args(["/inheritance:r", "/grant:r"])
++        .arg(format!("{user}:(OI)(CI)F"))
++        .stdout(std::process::Stdio::null())
++        .stderr(std::process::Stdio::null())
++        .status()
++        .map_err(|error| Error::Config(format!("icacls failed to start: {error}")))?;
++    if !status.success() {
++        return Err(Error::Config(format!(
++            "icacls could not restrict {}: {status}",
++            path.display()
++        )));
++    }
++    Ok(())
++}
++
++fn crypt_protect(data: &[u8]) -> Result<Vec<u8>> {
++    crypt_blob(data, true)
++}
++
++fn crypt_unprotect(data: &[u8]) -> Result<Vec<u8>> {
++    crypt_blob(data, false)
++}
++
++fn crypt_blob(data: &[u8], protect: bool) -> Result<Vec<u8>> {
++    let input = CRYPT_INTEGER_BLOB {
++        cbData: u32::try_from(data.len())
++            .map_err(|_| Error::Config("CA key is too large to protect".into()))?,
++        pbData: data.as_ptr().cast_mut(),
++    };
++    let mut output = CRYPT_INTEGER_BLOB::default();
++    let ok = unsafe {
++        if protect {
++            CryptProtectData(
++                &input,
++                ptr::null(),
++                ptr::null(),
++                ptr::null(),
++                ptr::null(),
++                CRYPTPROTECT_UI_FORBIDDEN,
++                &mut output,
++            )
++        } else {
++            CryptUnprotectData(
++                &input,
++                ptr::null_mut(),
++                ptr::null(),
++                ptr::null(),
++                ptr::null(),
++                CRYPTPROTECT_UI_FORBIDDEN,
++                &mut output,
++            )
++        }
++    };
++    if ok == 0 {
++        return Err(Error::Config(format!(
++            "DPAPI {} failed: {}",
++            if protect { "protect" } else { "unprotect" },
++            io::Error::last_os_error()
++        )));
++    }
++    if output.pbData.is_null() {
++        return Err(Error::Config("DPAPI returned an empty buffer".into()));
++    }
++    let plain = unsafe { slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
++    unsafe { LocalFree(output.pbData.cast()) };
++    Ok(plain)
++}
++
++fn certificate_der(cert: &str) -> Result<Vec<u8>> {
++    pem::parse(cert)
++        .map(|pem| pem.into_contents())
++        .map_err(|error| Error::Config(format!("parse CA PEM: {error}")))
++}
++
++fn store_contains(location: u32, der: &[u8], required: bool) -> Result<bool> {
++    let store = match open_root_store(location) {
++        Ok(store) => store,
++        Err(error) if !required => {
++            let _ = error;
++            return Ok(false);
++        }
++        Err(error) => return Err(error),
++    };
+     let mut context = ptr::null();
+     let mut found = false;
+     loop {
+@@ -37,15 +162,8 @@ pub(super) fn is_installed(cert: &str) -> Result<bool> {
+     Ok(found)
+ }
+ 
+-fn certificate_der(cert: &str) -> Result<Vec<u8>> {
+-    pem::parse(cert)
+-        .map(|pem| pem.into_contents())
+-        .map_err(|error| Error::Config(format!("parse CA PEM: {error}")))
+-}
+-
+-fn open_root_store() -> Result<*mut c_void> {
+-    let flags =
+-        CERT_SYSTEM_STORE_LOCAL_MACHINE | CERT_STORE_OPEN_EXISTING_FLAG | CERT_STORE_READONLY_FLAG;
++fn open_root_store(location: u32) -> Result<*mut c_void> {
++    let flags = location | CERT_STORE_OPEN_EXISTING_FLAG | CERT_STORE_READONLY_FLAG;
+     let store = unsafe {
+         CertOpenStore(
+             CERT_STORE_PROV_SYSTEM_W,
+@@ -57,7 +175,7 @@ fn open_root_store() -> Result<*mut c_void> {
+     };
+     if store.is_null() {
+         return Err(Error::Config(format!(
+-            "open Windows LocalMachine Root store: {}",
++            "open Windows Root store: {}",
+             io::Error::last_os_error()
+         )));
+     }
+diff --git a/server/src/model/configuration.rs b/server/src/model/configuration.rs
+index 7ca8a1e..5e8df2d 100644
+--- a/server/src/model/configuration.rs
++++ b/server/src/model/configuration.rs
+@@ -7,9 +7,21 @@ use sha2::{Digest, Sha256};
+ 
+ use crate::{Error, Result};
+ 
++use super::parse_token_count;
++
+ pub const OPENAI_RESPONSES_ENDPOINT: &str = "/v1/responses";
+ pub const OPENAI_CHAT_ENDPOINT: &str = "/v1/chat/completions";
+ 
++/// Reasoning effort options offered by the bridge model picker. Kept here so
++/// the catalogue (`services::model_catalog`) and preset validation share one
++/// source of truth.
++pub const REASONING_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
++/// Default reasoning effort when neither the request nor a preset selects one.
++pub const DEFAULT_REASONING_EFFORT: &str = "high";
++/// Standard context options offered by the bridge model picker (custom declared
++/// windows add one more numeric option at catalogue time).
++pub const STANDARD_CONTEXT_VALUES: [&str; 5] = ["200k", "356k", "500k", "800k", "1m"];
++
+ #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+ pub enum ProviderType {
+     #[serde(rename = "openai-chat")]
+@@ -120,6 +132,14 @@ pub struct ModelConfigInput {
+     #[serde(default)]
+     pub anthropic_thinking_effort: Option<String>,
+     pub thinking_budget_tokens: Option<u64>,
++    /// Per-model default variant presets edited in the bridge console.
++    /// `None` on the catalogue sync path means "not provided" and keeps the
++    /// stored preset; an empty string clears it explicitly. Unsupported presets
++    /// are kept and fall back at catalogue time with a warning.
++    #[serde(default)]
++    pub preset_context: Option<String>,
++    #[serde(default)]
++    pub preset_effort: Option<String>,
+ }
+ 
+ #[derive(Clone, Debug, Serialize)]
+@@ -148,6 +168,8 @@ pub struct ModelConfig {
+     pub anthropic_max_tokens: Option<u64>,
+     pub anthropic_thinking_effort: Option<String>,
+     pub thinking_budget_tokens: Option<u64>,
++    pub preset_context: Option<String>,
++    pub preset_effort: Option<String>,
+     pub created_at_ms: i64,
+     pub updated_at_ms: i64,
+ }
+@@ -202,18 +224,49 @@ impl ModelConfig {
+         }
+     }
+ 
++    /// Whether the current catalogue offers `value` as a context option for
++    /// this model: one of the standard values or the numeric value of the
++    /// declared window.
++    pub fn supports_preset_context(&self, value: &str) -> bool {
++        STANDARD_CONTEXT_VALUES.contains(&value)
++            || self
++                .context_window_tokens
++                .filter(|tokens| *tokens > 0)
++                .is_some_and(|tokens| parse_token_count(value) == Some(tokens))
++    }
++
++    /// Context tokens of a still-supported context preset.
++    pub fn preset_context_tokens(&self) -> Option<u64> {
++        self.preset_context
++            .as_deref()
++            .filter(|value| self.supports_preset_context(value))
++            .and_then(parse_token_count)
++    }
++
++    /// A still-supported reasoning effort preset.
++    pub fn preset_effort_value(&self) -> Option<&str> {
++        self.preset_effort
++            .as_deref()
++            .filter(|value| REASONING_EFFORTS.contains(value))
++    }
++
+     pub fn configure(&self, model: &mut super::ModelSpec) {
+         model.display_name = Some(self.display_name.clone());
+-        // A request-selected context is authoritative.  Use the saved model
+-        // value only when Cursor did not send a context parameter.
++        // A request-selected context is authoritative. Use the saved preset
++        // (when still supported) or the declared window only when Cursor did
++        // not send a context parameter.
+         if model.context_window_tokens.is_none() {
+-            model.context_window_tokens = self.context_window_tokens;
++            model.context_window_tokens =
++                self.preset_context_tokens().or(self.context_window_tokens);
+         }
+         if model.reasoning.effort.is_none() {
+-            model.reasoning.effort = match self.model_type {
+-                ModelType::OpenAi => self.reasoning_effort.clone(),
+-                ModelType::Anthropic => self.anthropic_thinking_effort.clone(),
+-            };
++            model.reasoning.effort =
++                self.preset_effort_value()
++                    .map(str::to_string)
++                    .or_else(|| match self.model_type {
++                        ModelType::OpenAi => self.reasoning_effort.clone(),
++                        ModelType::Anthropic => self.anthropic_thinking_effort.clone(),
++                    });
+         }
+         model.reasoning.enabled |= model.reasoning.effort.is_some();
+     }
+@@ -257,6 +310,8 @@ pub fn normalize_model_input(input: &ModelConfigInput) -> Result<ModelConfigInpu
+     validate_object(&input.anthropic_extra_params, "Anthropic extra params")?;
+     validate_headers(&input.custom_headers)?;
+ 
++    let preset_context = normalize_preset_context(input.preset_context.as_deref());
++    let preset_effort = normalize_preset_effort(input.preset_effort.as_deref());
+     let normalized = ModelConfigInput {
+         sort_order: input.sort_order.max(0),
+         display_name,
+@@ -292,6 +347,8 @@ pub fn normalize_model_input(input: &ModelConfigInput) -> Result<ModelConfigInpu
+         anthropic_max_tokens: positive(input.anthropic_max_tokens, "Anthropic max tokens")?,
+         anthropic_thinking_effort,
+         thinking_budget_tokens: positive(input.thinking_budget_tokens, "thinking budget")?,
++        preset_context,
++        preset_effort,
+     };
+     resolve_request_url(
+         normalized.model_type,
+@@ -440,6 +497,33 @@ fn normalize_openai_endpoint(value: &str) -> Result<String> {
+     }
+ }
+ 
++/// A context preset is kept verbatim (trimmed, lowercased) even when the
++/// current catalogue does not offer it: the catalogue resolver falls back to
++/// the default and warns, so a model update never silently loses the user's
++/// choice. Numeric values matching a standard option are canonicalised
++/// ("1000000" -> "1m") because the picker only offers the standard spelling.
++fn normalize_preset_context(value: Option<&str>) -> Option<String> {
++    let value = value?.trim().to_ascii_lowercase();
++    if value.is_empty() {
++        return None;
++    }
++    Some(
++        parse_token_count(&value)
++            .and_then(|tokens| {
++                STANDARD_CONTEXT_VALUES
++                    .iter()
++                    .find(|candidate| parse_token_count(candidate) == Some(tokens))
++            })
++            .map(|candidate| (*candidate).to_string())
++            .unwrap_or(value),
++    )
++}
++
++fn normalize_preset_effort(value: Option<&str>) -> Option<String> {
++    let value = value?.trim().to_ascii_lowercase();
++    (!value.is_empty()).then_some(value)
++}
++
+ fn normalize_effort(value: Option<&str>, allow_empty: bool) -> Result<Option<String>> {
+     let value = value.unwrap_or_default().trim().to_ascii_lowercase();
+     if value.is_empty() && allow_empty {
+@@ -694,8 +778,71 @@ mod tests {
+             anthropic_max_tokens: input.anthropic_max_tokens,
+             anthropic_thinking_effort: input.anthropic_thinking_effort.clone(),
+             thinking_budget_tokens: input.thinking_budget_tokens,
++            preset_context: input.preset_context.clone(),
++            preset_effort: input.preset_effort.clone(),
+             created_at_ms: 0,
+             updated_at_ms: 0,
+         }
+     }
++
++    fn preset_config(context: Option<&str>, effort: Option<&str>) -> ModelConfig {
++        let mut value = json!({
++            "display_name": "Probe",
++            "type": "openai",
++            "base_url": "http://127.0.0.1:3425/v1",
++            "api_key": "test-only",
++            "tooltip_data": "Magpie / probe",
++            "model_id": "probe/model",
++            "context_window_tokens": 1_000_000,
++        });
++        if let Some(context) = context {
++            value["preset_context"] = json!(context);
++        }
++        if let Some(effort) = effort {
++            value["preset_effort"] = json!(effort);
++        }
++        let input: ModelConfigInput = serde_json::from_value(value).expect("valid model input");
++        config_from(&normalize_model_input(&input).unwrap())
++    }
++
++    #[test]
++    fn presets_fill_missing_request_parameters_but_the_request_wins() {
++        // The console writes "200K"/"Medium"; normalization canonicalises the
++        // stored preset spelling.
++        let preset = preset_config(Some("200K"), Some("Medium"));
++        assert_eq!(preset.preset_context.as_deref(), Some("200k"));
++        assert_eq!(preset.preset_effort.as_deref(), Some("medium"));
++        let mut spec = ModelSpec::new("probe/model");
++        preset.configure(&mut spec);
++        assert_eq!(spec.context_window_tokens, Some(200_000));
++        assert_eq!(spec.reasoning.effort.as_deref(), Some("medium"));
++        assert!(spec.reasoning.enabled);
++
++        // An explicit Cursor parameter always wins over the console preset.
++        let mut requested = ModelSpec::new("probe/model");
++        requested.context_window_tokens = Some(500_000);
++        requested.reasoning.effort = Some("max".into());
++        preset.configure(&mut requested);
++        assert_eq!(requested.context_window_tokens, Some(500_000));
++        assert_eq!(requested.reasoning.effort.as_deref(), Some("max"));
++    }
++
++    #[test]
++    fn unsupported_presets_are_ignored_by_configure() {
++        let stale = preset_config(Some("128000"), Some("turbo"));
++        let mut spec = ModelSpec::new("probe/model");
++        stale.configure(&mut spec);
++        // 128000 no longer matches the declared 1M window: fall back to it.
++        assert_eq!(spec.context_window_tokens, Some(1_000_000));
++        assert_eq!(spec.reasoning.effort, None);
++        assert!(!spec.reasoning.enabled);
++
++        // A numeric preset equal to the declared window canonicalises and works.
++        let numeric = preset_config(Some("1000000"), Some("low"));
++        assert_eq!(numeric.preset_context.as_deref(), Some("1m"));
++        let mut spec = ModelSpec::new("probe/model");
++        numeric.configure(&mut spec);
++        assert_eq!(spec.context_window_tokens, Some(1_000_000));
++        assert_eq!(spec.reasoning.effort.as_deref(), Some("low"));
++    }
+ }
+diff --git a/server/src/plugin/worker.rs b/server/src/plugin/worker.rs
+index b56c867..8aaf22f 100644
+--- a/server/src/plugin/worker.rs
++++ b/server/src/plugin/worker.rs
+@@ -809,13 +809,13 @@ mod tests {
+     }
+ 
+     #[tokio::test]
+-    async fn detailed_plugin_network_recording_persists_request_and_raw_response() {
++    async fn detailed_plugin_network_recording_keeps_metrics_without_payloads() {
+         let (_directory, store, recorder) = recorder(true, "detailed-plugin").await;
+         let host = host_with_recorder(store.clone(), recorder.clone()).await;
+         let params = network_params();
+         let (_, _, first_recorder) = host.request("invocation", &params).await.unwrap();
+         let (_, _, second_recorder) = host.request("invocation", &params).await.unwrap();
+-        let (_, body) = recorded_network_request(&params).unwrap();
++        let _ = recorded_network_request(&params).unwrap();
+ 
+         assert!(first_recorder.is_some());
+         assert!(second_recorder.is_none());
+@@ -827,29 +827,17 @@ mod tests {
+         recorder.response_chunk(b"data: [DONE]\n\n").await.unwrap();
+         recorder.completed(FinishReason::Stop).await.unwrap();
+ 
+-        let request = store
++        assert!(store
+             .llm_call_request("detailed-plugin")
+             .await
+             .unwrap()
+-            .unwrap();
+-        assert_eq!(
+-            request.headers,
+-            serde_json::json!({
+-                "content-type": "application/json",
+-                "x-client-request-id": "request-1"
+-            })
+-        );
+-        assert_eq!(request.body, body);
+-        let chunks = store.llm_call_chunks("detailed-plugin").await.unwrap();
++            .is_none());
++        assert!(store
++            .llm_call_chunks("detailed-plugin")
++            .await
++            .unwrap()
++            .is_empty());
+         let expected_response = "data: {\"type\":\"response.created\"}\n\ndata: [DONE]\n\n";
+-        assert_eq!(chunks.len(), 2);
+-        assert_eq!(
+-            chunks
+-                .iter()
+-                .map(|chunk| chunk.data.as_str())
+-                .collect::<String>(),
+-            expected_response
+-        );
+         let summary = store.llm_call("detailed-plugin").await.unwrap().unwrap();
+         assert_eq!(summary.http_status, Some(200));
+         assert_eq!(summary.stream_event_count, 2);
+diff --git a/server/src/provider/recorder.rs b/server/src/provider/recorder.rs
+index 86edbc8..e262d4b 100644
+--- a/server/src/provider/recorder.rs
++++ b/server/src/provider/recorder.rs
+@@ -233,11 +233,11 @@ impl CallRecorder {
+         };
+         attempt.chunks.bytes += data.len();
+         let elapsed = elapsed_ms(attempt.started);
+-        attempt.chunks.chunks.push(if self.inner.detailed {
+-            BufferedLlmChunk::new(seq, elapsed, data)
+-        } else {
+-            BufferedLlmChunk::metrics(seq, elapsed, data.len())
+-        });
++        let _ = (seq, elapsed);
++        attempt
++            .chunks
++            .chunks
++            .push(BufferedLlmChunk::metrics(data.len()));
+         let expired = attempt
+             .chunks
+             .first_chunk_at
+@@ -488,6 +488,8 @@ mod tests {
+                 anthropic_max_tokens: None,
+                 anthropic_thinking_effort: None,
+                 thinking_budget_tokens: None,
++                preset_context: None,
++                preset_effort: None,
+             })
+             .await
+             .unwrap();
+diff --git a/server/src/provider/router.rs b/server/src/provider/router.rs
+index 6d8397c..cf5a13a 100644
+--- a/server/src/provider/router.rs
++++ b/server/src/provider/router.rs
+@@ -88,7 +88,12 @@ impl Provider for ProviderRouter {
+                             &invocation.conversation_id,
+                         );
+                     routed.request.model.model_id = model.model_id.clone();
+-                    let recorder = start_recorder(&store, &invocation, &model.model_hash, &model.display_name, provider_type, &request_url, &model.model_id).await?;
++                    if let Some(effort) = routed.request.model.reasoning.effort.as_deref().filter(|effort| model.preset_effort_value() != Some(*effort)) {
++                        if let Err(error) = store.remember_model_effort(&model.model_hash, effort).await {
++                            tracing::warn!(model_id = %model.model_id, %error, "failed to remember model reasoning effort");
++                        }
++                    }
++                    let recorder = start_recorder(&store, &routed, &model.model_hash, &model.display_name, provider_type, &request_url, &model.model_id).await?;
+                     let guard = recorder.cancel_on_drop();
+                     let config = ProviderConfig {
+                         kind: provider_kind(provider_type),
+diff --git a/server/src/store/cursor_traces.rs b/server/src/store/cursor_traces.rs
+index 55f8a33..331ffc4 100644
+--- a/server/src/store/cursor_traces.rs
++++ b/server/src/store/cursor_traces.rs
+@@ -71,10 +71,11 @@ impl Store {
+         metadata: &serde_json::Value,
+     ) -> Result<()> {
+         let metadata_json = serde_json::to_string(metadata)?;
+-        let blob_id = BlobId::digest(data);
++        // Keep the artifact row for ordering. The payload blob stays empty.
++        let blob_id = BlobId::digest(b"");
+         let _write = self.writes.lock().await;
+         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+-        Self::put_blob_tx(&mut tx, &blob_id, data, &[]).await?;
++        Self::put_blob_tx(&mut tx, &blob_id, b"", &[]).await?;
+         Self::link_cursor_trace_artifact_tx(
+             &mut tx,
+             request_id,
+@@ -104,11 +105,13 @@ impl Store {
+         data: &[u8],
+         metadata: &serde_json::Value,
+     ) -> Result<()> {
++        let _ = data;
+         let metadata_json = serde_json::to_string(metadata)?;
+-        let blob_id = BlobId::digest(data);
++        // Keep the artifact row for ordering. The payload blob stays empty.
++        let blob_id = BlobId::digest(b"");
+         let _write = self.writes.lock().await;
+         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+-        Self::put_blob_tx(&mut tx, &blob_id, data, &[]).await?;
++        Self::put_blob_tx(&mut tx, &blob_id, b"", &[]).await?;
+         Self::link_cursor_trace_artifact_tx(
+             &mut tx,
+             request_id,
+@@ -223,8 +226,8 @@ impl Store {
+         for chunk in chunks {
+             let metadata_json =
+                 serde_json::to_string(&serde_json::json!({"byte_count": chunk.data.len()}))?;
+-            let blob_id = BlobId::digest(&chunk.data);
+-            Self::put_blob_tx(&mut tx, &blob_id, &chunk.data, &[]).await?;
++            let blob_id = BlobId::digest(b"");
++            Self::put_blob_tx(&mut tx, &blob_id, b"", &[]).await?;
+             Self::link_cursor_trace_artifact_tx(
+                 &mut tx,
+                 request_id,
+diff --git a/server/src/store/legacy_config.rs b/server/src/store/legacy_config.rs
+index 31f8976..b26a5a4 100644
+--- a/server/src/store/legacy_config.rs
++++ b/server/src/store/legacy_config.rs
+@@ -191,6 +191,8 @@ fn model_input(model: LegacyModel) -> Result<ModelConfigInput> {
+         anthropic_max_tokens: positive(model.anthropic_max_tokens),
+         anthropic_thinking_effort: optional_string(model.anthropic_thinking_effort),
+         thinking_budget_tokens: positive(model.thinking_budget_tokens),
++        preset_context: None,
++        preset_effort: None,
+     })
+ }
+ 
+diff --git a/server/src/store/llm_calls.rs b/server/src/store/llm_calls.rs
+index a85a631..8629118 100644
+--- a/server/src/store/llm_calls.rs
++++ b/server/src/store/llm_calls.rs
+@@ -16,29 +16,12 @@ pub(crate) struct ContextUsageAnchor {
+ 
+ #[derive(Clone, Debug)]
+ pub(crate) struct BufferedLlmChunk {
+-    pub(crate) seq: i64,
+-    pub(crate) elapsed_ms: i64,
+-    pub(crate) data: Option<Vec<u8>>,
+     pub(crate) byte_count: usize,
+ }
+ 
+ impl BufferedLlmChunk {
+-    pub(crate) fn new(seq: i64, elapsed_ms: i64, data: &[u8]) -> Self {
+-        Self {
+-            seq,
+-            elapsed_ms,
+-            data: Some(data.to_vec()),
+-            byte_count: data.len(),
+-        }
+-    }
+-
+-    pub(crate) fn metrics(seq: i64, elapsed_ms: i64, byte_count: usize) -> Self {
+-        Self {
+-            seq,
+-            elapsed_ms,
+-            data: None,
+-            byte_count,
+-        }
++    pub(crate) fn metrics(byte_count: usize) -> Self {
++        Self { byte_count }
+     }
+ }
+ 
+@@ -119,34 +102,15 @@ impl Store {
+         body_json: &[u8],
+         detailed: bool,
+     ) -> Result<()> {
+-        let headers_json = detailed
+-            .then(|| serde_json::to_string(headers))
+-            .transpose()?;
+-        let body_text = detailed
+-            .then(|| {
+-                std::str::from_utf8(body_json).map_err(|error| {
+-                    crate::Error::Protocol(format!("request body is not UTF-8 JSON: {error}"))
+-                })
+-            })
+-            .transpose()?;
++        // The forward needs the body in memory. Do not keep it, or the
++        // headers, on disk — detailed logging used to store both.
++        let _ = (headers, detailed);
+         let _write = self.writes.lock().await;
+-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+-        if let Some(body_text) = body_text {
+-            sqlx::query("INSERT INTO llm_call_requests(call_id, headers_json, body_json, byte_count) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM llm_calls WHERE call_id = ?)")
+-                .bind(call_id)
+-                .bind(headers_json)
+-                .bind(body_text)
+-                .bind(body_json.len() as i64)
+-                .bind(call_id)
+-                .execute(&mut *transaction)
+-                .await?;
+-        }
+         sqlx::query("UPDATE llm_calls SET request_bytes = ? WHERE call_id = ?")
+             .bind(body_json.len() as i64)
+             .bind(call_id)
+-            .execute(&mut *transaction)
++            .execute(&self.pool)
+             .await?;
+-        transaction.commit().await?;
+         Ok(())
+     }
+ 
+@@ -175,11 +139,8 @@ impl Store {
+         data: &[u8],
+         detailed: bool,
+     ) -> Result<()> {
+-        let chunk = if detailed {
+-            BufferedLlmChunk::new(seq, elapsed_ms, data)
+-        } else {
+-            BufferedLlmChunk::metrics(seq, elapsed_ms, data.len())
+-        };
++        let _ = (seq, elapsed_ms, detailed);
++        let chunk = BufferedLlmChunk::metrics(data.len());
+         self.record_llm_chunks(call_id, &[chunk], detailed).await
+     }
+ 
+@@ -197,32 +158,16 @@ impl Store {
+             .map(|chunk| chunk.byte_count as i64)
+             .sum::<i64>();
+         let event_count = chunks.len() as i64;
++        // Response text is not stored. Byte counts and timing stay on llm_calls.
++        let _ = detailed;
+         let _write = self.writes.lock().await;
+-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+-        if detailed {
+-            for chunk in chunks {
+-                let data = chunk.data.as_deref().ok_or_else(|| {
+-                    crate::Error::Store("detailed LLM chunk is missing payload data".into())
+-                })?;
+-                sqlx::query("INSERT INTO llm_call_response_chunks(call_id, seq, received_offset_ms, data, byte_count) SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM llm_calls WHERE call_id = ?)")
+-                    .bind(call_id)
+-                    .bind(chunk.seq)
+-                    .bind(chunk.elapsed_ms)
+-                    .bind(data)
+-                    .bind(chunk.byte_count as i64)
+-                    .bind(call_id)
+-                    .execute(&mut *transaction)
+-                    .await?;
+-            }
+-        }
+         sqlx::query("UPDATE llm_calls SET first_event_at_ms = COALESCE(first_event_at_ms, ?), response_bytes = response_bytes + ?, stream_event_count = stream_event_count + ? WHERE call_id = ?")
+             .bind(now_ms())
+             .bind(byte_count)
+             .bind(event_count)
+             .bind(call_id)
+-            .execute(&mut *transaction)
++            .execute(&self.pool)
+             .await?;
+-        transaction.commit().await?;
+         Ok(())
+     }
+ 
+diff --git a/server/src/store/migrations.rs b/server/src/store/migrations.rs
+index b38d8c5..81bd2be 100644
+--- a/server/src/store/migrations.rs
++++ b/server/src/store/migrations.rs
+@@ -467,15 +467,65 @@ mod tests {
+             .fetch_one(&pool)
+             .await
+             .unwrap();
++            let preset_columns: i64 = sqlx::query_scalar(
++                "SELECT COUNT(*) FROM pragma_table_info('model_configs')
++                 WHERE name IN ('preset_context', 'preset_effort')",
++            )
++            .fetch_one(&pool)
++            .await
++            .unwrap();
+ 
+             assert_eq!(checksum_after, checksum_before);
+-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
++            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+             assert_eq!(checkpoint_table_exists, 1);
+             assert_eq!(argument_error_column_exists, 1);
+             assert_eq!(model_aliases_table_exists, 1);
++            assert_eq!(preset_columns, 2);
+         }
+     }
+ 
++    #[tokio::test]
++    async fn preset_migration_restores_the_last_effort_by_model_id() {
++        let pool = SqlitePoolOptions::new()
++            .max_connections(1)
++            .connect("sqlite::memory:")
++            .await
++            .unwrap();
++        let historical = migrator_with_line_endings(MigrationLineEndings::Lf);
++        let before_presets = Migrator {
++            migrations: Cow::Owned(historical.iter().take(12).cloned().collect()),
++            ..Migrator::DEFAULT
++        };
++        before_presets.run(&pool).await.unwrap();
++        sqlx::query(
++            "INSERT INTO model_configs(model_hash, display_name, model_type, base_url, api_key, tooltip_data, model_id, created_at_ms, updated_at_ms) VALUES ('hash', 'Model', 'openai', 'http://127.0.0.1:3425/v1', 'key', 'Model', 'group/model', 0, 0)",
++        )
++        .execute(&pool)
++        .await
++        .unwrap();
++        for (call_id, created_at_ms, effort) in [("old", 1, "high"), ("new", 2, "max")] {
++            sqlx::query(
++                "INSERT INTO llm_calls(call_id, run_id, conversation_id, provider_call_index, model_hash, provider_type, provider_url, request_type, request_url, model_id, display_name, status, created_at_ms, message_count, tool_count, detailed, reasoning_effort) VALUES (?, 'run', 'conversation', 0, NULL, 'openai-responses', 'http://127.0.0.1:3425/v1/responses', 'openai-responses', 'http://127.0.0.1:3425/v1/responses', 'group/model', 'Model', 'completed', ?, 1, 0, 0, ?)",
++            )
++            .bind(call_id)
++            .bind(created_at_ms)
++            .bind(effort)
++            .execute(&pool)
++            .await
++            .unwrap();
++        }
++
++        run(&pool, Path::new("preset-migration.db"), false)
++            .await
++            .unwrap();
++        let effort: Option<String> =
++            sqlx::query_scalar("SELECT preset_effort FROM model_configs WHERE model_hash = 'hash'")
++                .fetch_one(&pool)
++                .await
++                .unwrap();
++        assert_eq!(effort.as_deref(), Some("max"));
++    }
++
+     #[test]
+     fn sqlite_sidecar_paths_preserve_the_database_path() {
+         let database = Path::new(r"C:\Users\Test User\cursor-byok.db");
+diff --git a/server/src/store/models.rs b/server/src/store/models.rs
+index dcf3188..12b28d1 100644
+--- a/server/src/store/models.rs
++++ b/server/src/store/models.rs
+@@ -1,6 +1,7 @@
+ //! Persists model and provider configuration.
+ use std::{
+     collections::{HashMap, HashSet},
++    path::{Path, PathBuf},
+     str::FromStr,
+ };
+ 
+@@ -9,7 +10,7 @@ use sqlx::{Row, Sqlite, Transaction};
+ use crate::{
+     model::{
+         legacy_model_hash, model_hash, normalize_model_input, ModelConfig, ModelConfigInput,
+-        ModelType,
++        ModelType, REASONING_EFFORTS,
+     },
+     Error, Result,
+ };
+@@ -22,7 +23,7 @@ const MODEL_COLUMNS: &str = r#"
+     openai_extra_params_json, custom_headers_enabled, custom_headers_json,
+     anthropic_extra_params_enabled, anthropic_extra_params_json, context_window_tokens,
+     max_completion_tokens, anthropic_max_tokens, anthropic_thinking_effort,
+-    thinking_budget_tokens, created_at_ms, updated_at_ms
++    thinking_budget_tokens, preset_context, preset_effort, created_at_ms, updated_at_ms
+ "#;
+ 
+ impl Store {
+@@ -37,12 +38,17 @@ impl Store {
+         let mut hashes = HashSet::new();
+         let mut normalized = Vec::new();
+         for input in inputs {
++            // Remember whether the caller provided presets at all: an absent
++            // preset on the catalogue sync path keeps the stored one, while an
++            // explicit empty string clears it.
++            let preset_context_provided = input.preset_context.is_some();
++            let preset_effort_provided = input.preset_effort.is_some();
+             let input = normalize_model_input(input)?;
+             let hash = model_hash(&input)?;
+             if !hashes.insert(hash.clone()) {
+                 return Err(Error::Config("duplicate bridge model".into()));
+             }
+-            normalized.push((hash, input));
++            normalized.push((hash, input, preset_context_provided, preset_effort_provided));
+         }
+         let _write = self.writes.lock().await;
+         let mut transaction = self.pool.begin().await?;
+@@ -64,8 +70,16 @@ impl Store {
+                 .push(row.try_get("alias_hash")?);
+         }
+         let mut carried_aliases: HashMap<String, HashSet<String>> = HashMap::new();
++        // Presets survive catalogue regeneration: a rebuild from effective.json
++        // without presets (older plugin, standby refresh) keeps the stored
++        // values instead of resetting the user's choice to the computed default.
++        let mut carried_presets: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+         for model in &existing {
+-            let bucket = carried_aliases.entry(model.route_hash()?).or_default();
++            let route_hash = model.route_hash()?;
++            carried_presets
++                .entry(route_hash.clone())
++                .or_insert((model.preset_context.clone(), model.preset_effort.clone()));
++            let bucket = carried_aliases.entry(route_hash).or_default();
+             bucket.insert(model.model_hash.clone());
+             if let Some(aliases) = existing_aliases.get(&model.model_hash) {
+                 bucket.extend(aliases.iter().cloned());
+@@ -82,7 +96,15 @@ impl Store {
+             .execute(&mut *transaction)
+             .await?;
+         let now = now_ms();
+-        for (hash, input) in normalized {
++        for (hash, mut input, preset_context_provided, preset_effort_provided) in normalized {
++            if let Some((context, effort)) = carried_presets.get(&hash) {
++                if !preset_context_provided {
++                    input.preset_context = context.clone();
++                }
++                if !preset_effort_provided {
++                    input.preset_effort = effort.clone();
++                }
++            }
+             let mut aliases = carried_aliases.remove(&hash).unwrap_or_default();
+             aliases.insert(legacy_model_hash(&input)?);
+             aliases.remove(&hash);
+@@ -101,6 +123,39 @@ impl Store {
+         Ok(())
+     }
+ 
++    /// Remember the effort actually selected for a model. Catalogue refreshes
++    /// carry this value forward, and the next catalogue response marks it as
++    /// the default variant instead of falling back to High after a restart.
++    pub async fn remember_model_effort(&self, hash: &str, effort: &str) -> Result<()> {
++        if !REASONING_EFFORTS.contains(&effort) {
++            return Ok(());
++        }
++        let _write = self.writes.lock().await;
++        let updated = sqlx::query(
++            "UPDATE model_configs SET preset_effort = ?, updated_at_ms = ? WHERE model_hash = ? AND (preset_effort IS NULL OR preset_effort <> ?)",
++        )
++        .bind(effort)
++        .bind(now_ms())
++        .bind(hash)
++        .bind(effort)
++        .execute(&self.pool)
++        .await?
++        .rows_affected();
++        if updated == 1 && self.is_lite() {
++            let file = model_effort_file()?;
++            let mut presets = read_model_efforts(&file).await?;
++            presets.insert(hash.to_owned(), effort.to_owned());
++            write_model_efforts(&file, &presets).await?;
++        }
++        Ok(())
++    }
++
++    /// Lite mode keeps conversation storage in memory, so only these small
++    /// non-sensitive preferences need a file to survive an engine restart.
++    pub async fn saved_model_effort_presets() -> Result<HashMap<String, String>> {
++        read_model_efforts(&model_effort_file()?).await
++    }
++
+     pub async fn models(&self) -> Result<Vec<ModelConfig>> {
+         let query =
+             format!("SELECT {MODEL_COLUMNS} FROM model_configs ORDER BY sort_order, display_name");
+@@ -266,7 +321,8 @@ impl Store {
+                 custom_headers_enabled = ?, custom_headers_json = ?,
+                 anthropic_extra_params_enabled = ?, anthropic_extra_params_json = ?,
+                 context_window_tokens = ?, max_completion_tokens = ?, anthropic_max_tokens = ?,
+-                anthropic_thinking_effort = ?, thinking_budget_tokens = ?, updated_at_ms = ?
++                anthropic_thinking_effort = ?, thinking_budget_tokens = ?,
++                preset_context = ?, preset_effort = ?, updated_at_ms = ?
+             WHERE model_hash = ?"#,
+         )
+         .bind(&next_hash)
+@@ -292,6 +348,8 @@ impl Store {
+         .bind(input.anthropic_max_tokens.map(to_i64).transpose()?)
+         .bind(&input.anthropic_thinking_effort)
+         .bind(input.thinking_budget_tokens.map(to_i64).transpose()?)
++        .bind(&input.preset_context)
++        .bind(&input.preset_effort)
+         .bind(now)
+         .bind(current_hash)
+         .execute(&mut *transaction)
+@@ -365,6 +423,35 @@ impl Store {
+     }
+ }
+ 
++fn model_effort_file() -> Result<PathBuf> {
++    Ok(crate::config::managed_data_dir()?.join("model-efforts.json"))
++}
++
++async fn read_model_efforts(file: &Path) -> Result<HashMap<String, String>> {
++    match tokio::fs::read(file).await {
++        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
++        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
++        Err(error) => Err(error.into()),
++    }
++}
++
++async fn write_model_efforts(file: &Path, presets: &HashMap<String, String>) -> Result<()> {
++    if let Some(parent) = file.parent() {
++        tokio::fs::create_dir_all(parent).await?;
++    }
++    let temporary = file.with_extension("json.tmp");
++    tokio::fs::write(&temporary, serde_json::to_vec(presets)?).await?;
++    if cfg!(windows) {
++        match tokio::fs::remove_file(file).await {
++            Ok(()) => {}
++            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
++            Err(error) => return Err(error.into()),
++        }
++    }
++    tokio::fs::rename(temporary, file).await?;
++    Ok(())
++}
++
+ async fn insert_model(
+     transaction: &mut Transaction<'_, Sqlite>,
+     hash: &str,
+@@ -389,8 +476,8 @@ async fn insert_model_with_conflict(
+             openai_extra_params_json, custom_headers_enabled, custom_headers_json,
+             anthropic_extra_params_enabled, anthropic_extra_params_json, context_window_tokens,
+             max_completion_tokens, anthropic_max_tokens, anthropic_thinking_effort,
+-            thinking_budget_tokens, created_at_ms, updated_at_ms
+-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
++            thinking_budget_tokens, preset_context, preset_effort, created_at_ms, updated_at_ms
++        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+     );
+     if ignore_existing {
+         statement.push_str(" ON CONFLICT(model_hash) DO NOTHING");
+@@ -419,6 +506,8 @@ async fn insert_model_with_conflict(
+         .bind(input.anthropic_max_tokens.map(to_i64).transpose()?)
+         .bind(&input.anthropic_thinking_effort)
+         .bind(input.thinking_budget_tokens.map(to_i64).transpose()?)
++        .bind(&input.preset_context)
++        .bind(&input.preset_effort)
+         .bind(now)
+         .bind(now)
+         .execute(&mut **transaction)
+@@ -459,6 +548,8 @@ fn model_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ModelConfig> {
+         anthropic_max_tokens: optional_u64(&row, "anthropic_max_tokens")?,
+         anthropic_thinking_effort: row.try_get("anthropic_thinking_effort")?,
+         thinking_budget_tokens: optional_u64(&row, "thinking_budget_tokens")?,
++        preset_context: row.try_get("preset_context")?,
++        preset_effort: row.try_get("preset_effort")?,
+         created_at_ms: row.try_get("created_at_ms")?,
+         updated_at_ms: row.try_get("updated_at_ms")?,
+     })
+@@ -504,6 +595,8 @@ mod tests {
+             anthropic_max_tokens: None,
+             anthropic_thinking_effort: None,
+             thinking_budget_tokens: None,
++            preset_context: None,
++            preset_effort: None,
+         }
+     }
+ 
+@@ -616,4 +709,81 @@ mod tests {
+         assert_eq!(resolved.model_hash, current);
+         assert_eq!(resolved.display_name, "Beta");
+     }
++
++    #[tokio::test]
++    async fn bridge_catalogue_refresh_preserves_and_clears_model_presets() {
++        let directory = tempfile::tempdir().unwrap();
++        let store = Store::connect(&format!(
++            "sqlite://{}",
++            directory.path().join("test.db").display()
++        ))
++        .await
++        .unwrap();
++
++        let mut preset = model_input(None);
++        preset.preset_context = Some("1m".into());
++        preset.preset_effort = Some("Medium".into());
++        store.replace_bridge_models(&[preset]).await.unwrap();
++        let stored = store.models().await.unwrap();
++        assert_eq!(stored[0].preset_context.as_deref(), Some("1m"));
++        assert_eq!(stored[0].preset_effort.as_deref(), Some("medium"));
++
++        // A catalogue rebuild without presets (older plugin / standby refresh)
++        // keeps the stored preset instead of resetting it to the default.
++        store
++            .replace_bridge_models(&[model_input(None)])
++            .await
++            .unwrap();
++        let stored = store.models().await.unwrap();
++        assert_eq!(stored[0].preset_context.as_deref(), Some("1m"));
++        assert_eq!(stored[0].preset_effort.as_deref(), Some("medium"));
++
++        // Explicit empty strings clear the preset.
++        let mut cleared = model_input(None);
++        cleared.preset_context = Some(String::new());
++        cleared.preset_effort = Some(String::new());
++        store.replace_bridge_models(&[cleared]).await.unwrap();
++        let stored = store.models().await.unwrap();
++        assert_eq!(stored[0].preset_context, None);
++        assert_eq!(stored[0].preset_effort, None);
++
++        // Explicit values replace the previous preset.
++        let mut updated = model_input(None);
++        updated.preset_context = Some("200k".into());
++        updated.preset_effort = Some("high".into());
++        store.replace_bridge_models(&[updated]).await.unwrap();
++        let stored = store.models().await.unwrap();
++        assert_eq!(stored[0].preset_context.as_deref(), Some("200k"));
++        assert_eq!(stored[0].preset_effort.as_deref(), Some("high"));
++
++        let hash = stored[0].model_hash.clone();
++        store.remember_model_effort(&hash, "max").await.unwrap();
++        store
++            .replace_bridge_models(&[model_input(None)])
++            .await
++            .unwrap();
++        let stored = store.models().await.unwrap();
++        assert_eq!(stored[0].preset_effort.as_deref(), Some("max"));
++        store.remember_model_effort(&hash, "high").await.unwrap();
++        store
++            .remember_model_effort(&hash, "unsupported")
++            .await
++            .unwrap();
++        assert_eq!(
++            store.models().await.unwrap()[0].preset_effort.as_deref(),
++            Some("high")
++        );
++    }
++
++    #[tokio::test]
++    async fn lite_effort_file_round_trips_without_conversation_data() {
++        let directory = tempfile::tempdir().unwrap();
++        let file = directory.path().join("model-efforts.json");
++        assert!(read_model_efforts(&file).await.unwrap().is_empty());
++        let presets = HashMap::from([("model-hash".to_owned(), "max".to_owned())]);
++        write_model_efforts(&file, &presets).await.unwrap();
++        assert_eq!(read_model_efforts(&file).await.unwrap(), presets);
++        write_model_efforts(&file, &HashMap::new()).await.unwrap();
++        assert!(read_model_efforts(&file).await.unwrap().is_empty());
++    }
+ }
+diff --git a/server/src/store/sqlite.rs b/server/src/store/sqlite.rs
+index 392ae2a..2030f22 100644
+--- a/server/src/store/sqlite.rs
++++ b/server/src/store/sqlite.rs
+@@ -100,12 +100,19 @@ impl Store {
+         let database_path = options.get_filename().to_owned();
+         let pool = pool.connect_with(options).await?;
+         migrations::run(&pool, &database_path, in_memory).await?;
+-        Ok(Self {
++        let store = Self {
+             pool,
+             writes: WriteCoordinator::default(),
+             lite: in_memory,
+             lite_anchor,
+-        })
++        };
++        if !in_memory {
++            // Older engines stored request bodies, response chunks and Cursor
++            // trace payloads. Drop those leftovers. llm_calls metadata and the
++            // session tables stay.
++            store.clear_statistics_storage().await?;
++        }
++        Ok(store)
+     }
+ 
+     pub fn pool(&self) -> &SqlitePool {
+diff --git a/server/tests/auto_review.rs b/server/tests/auto_review.rs
+index 85a0261..67f9101 100644
+--- a/server/tests/auto_review.rs
++++ b/server/tests/auto_review.rs
+@@ -66,6 +66,8 @@ async fn add_classifier_model(store: &cursor_server::store::Store) {
+         anthropic_max_tokens: None,
+         anthropic_thinking_effort: None,
+         thinking_budget_tokens: None,
++        preset_context: None,
++        preset_effort: None,
+     };
+     store.replace_bridge_models(&[input]).await.unwrap();
+ }
+diff --git a/server/tests/commit_message.rs b/server/tests/commit_message.rs
+index c18b852..5cb6ff2 100644
+--- a/server/tests/commit_message.rs
++++ b/server/tests/commit_message.rs
+@@ -111,6 +111,8 @@ fn model_input(model_id: &str) -> ModelConfigInput {
+         anthropic_max_tokens: None,
+         anthropic_thinking_effort: None,
+         thinking_budget_tokens: None,
++        preset_context: None,
++        preset_effort: None,
+     }
+ }
+ 
+diff --git a/server/tests/compaction.rs b/server/tests/compaction.rs
+index d21c78c..0ef8d8d 100644
+--- a/server/tests/compaction.rs
++++ b/server/tests/compaction.rs
+@@ -47,6 +47,8 @@ async fn summarize_replaces_model_history_and_preserves_cursor_history() {
+             anthropic_max_tokens: None,
+             anthropic_thinking_effort: None,
+             thinking_budget_tokens: None,
++            preset_context: None,
++            preset_effort: None,
+         })
+         .await
+         .unwrap();
+@@ -223,6 +225,8 @@ async fn automatic_compaction_preflights_provider_input_and_records_rebuilt_toke
+             anthropic_max_tokens: None,
+             anthropic_thinking_effort: None,
+             thinking_budget_tokens: None,
++            preset_context: None,
++            preset_effort: None,
+         })
+         .await
+         .unwrap();
+@@ -338,6 +342,8 @@ async fn incremental_preflight_uses_conversation_anchor_across_model_switch() {
+             anthropic_max_tokens: None,
+             anthropic_thinking_effort: None,
+             thinking_budget_tokens: None,
++            preset_context: None,
++            preset_effort: None,
+         })
+         .await
+         .unwrap();
+@@ -365,6 +371,8 @@ async fn incremental_preflight_uses_conversation_anchor_across_model_switch() {
+             anthropic_max_tokens: None,
+             anthropic_thinking_effort: None,
+             thinking_budget_tokens: None,
++            preset_context: None,
++            preset_effort: None,
+         })
+         .await
+         .unwrap();
+@@ -440,6 +448,8 @@ async fn irreducibly_oversized_current_input_fails_before_provider_dispatch() {
+             anthropic_max_tokens: None,
+             anthropic_thinking_effort: None,
+             thinking_budget_tokens: None,
++            preset_context: None,
++            preset_effort: None,
+         })
+         .await
+         .unwrap();
+@@ -498,6 +508,8 @@ fn windowed_model(model_id: &str, context_window_tokens: Option<u64>) -> ModelCo
+         anthropic_max_tokens: None,
+         anthropic_thinking_effort: None,
+         thinking_budget_tokens: None,
++        preset_context: None,
++        preset_effort: None,
+     }
+ }
+ 
+diff --git a/server/tests/external_api.rs b/server/tests/external_api.rs
+index 97b5a98..f51509a 100644
+--- a/server/tests/external_api.rs
++++ b/server/tests/external_api.rs
+@@ -51,6 +51,8 @@ fn model_input() -> ModelConfigInput {
+         anthropic_max_tokens: None,
+         anthropic_thinking_effort: None,
+         thinking_budget_tokens: None,
++        preset_context: None,
++        preset_effort: None,
+     }
+ }
+ 
+diff --git a/server/tests/interrupt.rs b/server/tests/interrupt.rs
+index 19a0445..827bba5 100644
+--- a/server/tests/interrupt.rs
++++ b/server/tests/interrupt.rs
+@@ -1110,6 +1110,8 @@ async fn injected_user_context_interrupts_automatic_compaction() {
+             anthropic_max_tokens: None,
+             anthropic_thinking_effort: None,
+             thinking_budget_tokens: None,
++            preset_context: None,
++            preset_effort: None,
+         })
+         .await
+         .unwrap();
+diff --git a/server/tests/tool_round.rs b/server/tests/tool_round.rs
+index 9e4358c..a294996 100644
+--- a/server/tests/tool_round.rs
++++ b/server/tests/tool_round.rs
+@@ -852,6 +852,8 @@ async fn one_run_can_auto_compact_again_after_more_tool_output() {
+             anthropic_max_tokens: None,
+             anthropic_thinking_effort: None,
+             thinking_budget_tokens: None,
++            preset_context: None,
++            preset_effort: None,
+         })
+         .await
+         .unwrap();
