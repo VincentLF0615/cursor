@@ -1,0 +1,154 @@
+diff --git a/server/src/cursor/checkpoint/messages/decode.rs b/server/src/cursor/checkpoint/messages/decode.rs
+index 0b87425..2429d76 100644
+--- a/server/src/cursor/checkpoint/messages/decode.rs
++++ b/server/src/cursor/checkpoint/messages/decode.rs
+@@ -212,27 +212,32 @@ fn decode_assistant(value: &Value, internal_id: &str) -> Result<MessageContent>
+ /// (for example `thinking` plus `narration`). Those signatures are not
+ /// provider replay envelopes for this engine, so the first opaque value is
+ /// kept and later opaque signatures are skipped instead of failing recovery of
+-/// the whole historical message (issue #66). BYOK replay envelopes stay
+-/// unambiguous: several envelopes in one message are still a protocol
+-/// conflict, while a single envelope replaces an earlier opaque signature.
++/// the whole historical message (issue #66). A structured BYOK replay envelope
++/// (`openai_responses` items, `anthropic` blocks, or `openai_chat`
++/// `reasoning_content`) replaces an earlier opaque signature and is not
++/// displaced by a later opaque signature. Several structured envelopes in one
++/// message keep the first envelope instead of rejecting the history.
+ fn merge_replay_signature(
+     current: Option<ProviderReplayState>,
+     signature: &str,
+ ) -> Result<Option<ProviderReplayState>> {
+-    let is_envelope = signature.starts_with(REPLAY_ENVELOPE_PREFIX);
++    let candidate = decode_replay_state(signature)?;
+     match current {
+-        None => Ok(Some(decode_replay_state(signature)?)),
+-        Some(existing) if !is_envelope => {
++        None => Ok(Some(candidate)),
++        Some(existing)
++            if existing.provider_kind == "cursor_opaque"
++                && candidate.provider_kind != "cursor_opaque" =>
++        {
++            Ok(Some(candidate))
++        }
++        Some(existing) => {
+             tracing::debug!(
+                 kept = %existing.provider_kind,
++                skipped = %candidate.provider_kind,
+                 "skipping additional Cursor reasoning signature"
+             );
+             Ok(Some(existing))
+         }
+-        Some(existing) if existing.provider_kind != "cursor_opaque" => Err(Error::Protocol(
+-            "Cursor assistant has multiple reasoning signatures".into(),
+-        )),
+-        Some(_) => Ok(Some(decode_replay_state(signature)?)),
+     }
+ }
+ 
+diff --git a/server/src/cursor/checkpoint/messages/tests.rs b/server/src/cursor/checkpoint/messages/tests.rs
+index f89748f..5a940c1 100644
+--- a/server/src/cursor/checkpoint/messages/tests.rs
++++ b/server/src/cursor/checkpoint/messages/tests.rs
+@@ -363,34 +363,81 @@ fn multiple_opaque_reasoning_signatures_round_trip_with_concatenated_thinking()
+ }
+ 
+ #[test]
+-fn multiple_byok_replay_envelopes_are_still_rejected() {
+-    let envelope = |thinking: &str| {
++fn multiple_byok_replay_envelopes_keep_the_first() {
++    let envelope = |provider_kind: &str, value: Value| {
+         let state = ProviderReplayState {
+-            provider_kind: "anthropic".into(),
+-            value: json!({"blocks":[{"type":"thinking","thinking":thinking,"signature":"sig"}]}),
++            provider_kind: provider_kind.into(),
++            value,
+         };
+         format!(
+             "cursor-byok:v1:{}",
+             base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&state).unwrap())
+         )
+     };
+-    let wire = json!({
+-        "role": "assistant",
+-        "id": "1",
+-        "content": [
+-            {"type": "reasoning", "text": "a", "signature": envelope("a")},
+-            {"type": "reasoning", "text": "b", "signature": envelope("b")},
+-        ],
+-    });
+-    let error = decode(
+-        serde_json::to_vec(&wire).unwrap().as_slice(),
+-        "cursor-root:two-envelopes".into(),
+-    )
+-    .unwrap_err();
+-    assert!(
+-        error.to_string().contains("multiple reasoning signatures"),
+-        "{error}"
+-    );
++    let first = ProviderReplayState {
++        provider_kind: "anthropic".into(),
++        value: json!({"blocks":[{"type":"thinking","thinking":"a","signature":"sig"}]}),
++    };
++    let cases = [
++        (
++            envelope(
++                "anthropic",
++                json!({"blocks":[{"type":"thinking","thinking":"a","signature":"sig"}]}),
++            ),
++            envelope(
++                "anthropic",
++                json!({"blocks":[{"type":"thinking","thinking":"b","signature":"sig"}]}),
++            ),
++            first.clone(),
++        ),
++        (
++            envelope(
++                "openai_responses",
++                json!({"items":[{"type":"reasoning","id":"rs_1"}]}),
++            ),
++            envelope(
++                "openai_responses",
++                json!({"items":[{"type":"reasoning","id":"rs_2"}]}),
++            ),
++            ProviderReplayState {
++                provider_kind: "openai_responses".into(),
++                value: json!({"items":[{"type":"reasoning","id":"rs_1"}]}),
++            },
++        ),
++        (
++            envelope(
++                "openai_chat",
++                json!({"reasoning_content":"first chat reasoning"}),
++            ),
++            envelope(
++                "openai_chat",
++                json!({"reasoning_content":"second chat reasoning"}),
++            ),
++            ProviderReplayState {
++                provider_kind: "openai_chat".into(),
++                value: json!({"reasoning_content":"first chat reasoning"}),
++            },
++        ),
++    ];
++    for (first_signature, second_signature, expected) in cases {
++        let wire = json!({
++            "role": "assistant",
++            "id": "1",
++            "content": [
++                {"type": "reasoning", "text": "a", "signature": first_signature},
++                {"type": "reasoning", "text": "b", "signature": second_signature},
++            ],
++        });
++        let message = decode(
++            serde_json::to_vec(&wire).unwrap().as_slice(),
++            "cursor-root:two-envelopes".into(),
++        )
++        .unwrap();
++        let MessageContent::Assistant { replay_state, .. } = &message.content else {
++            panic!("expected assistant");
++        };
++        assert_eq!(replay_state.as_ref(), Some(&expected));
++    }
+ }
+ 
+ #[test]

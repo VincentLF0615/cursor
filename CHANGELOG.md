@@ -1,5 +1,11 @@
 # Changelog
 
+## 未发布（多 reasoning 签名补丁移植到上游 0.2.73）
+
+- **引擎补丁**：`engine-patches/0.2.56-bridge.2.patch` 基于上游 `engine-0.2.56`，无法干净应用到当前上游 `0.2.73`（提交 `d0671908c5`）。新增 `engine-patches/0.2.73-bridge.1.patch`，把本地多 reasoning 签名口径移植到该基线。
+- **保留行为**：同一 assistant 历史消息有多个签名时，优先保留结构化 provider 回放 envelope（`openai_responses` items / `anthropic` blocks / `openai_chat` `reasoning_content`），后续普通 `cursor_opaque` 签名不能覆盖它；只有 `cursor_opaque` 时保留第一个且不报错。上游 0.2.68 已实现这两点，但仍拒绝同一消息中的多个结构化 envelope；本补丁改为保留第一个 envelope，并把上游测试 `multiple_byok_replay_envelopes_are_still_rejected` 改为 `multiple_byok_replay_envelopes_keep_the_first`。
+- **随包引擎**：内置二进制仍为 `0.2.56-bridge.2`。`0.2.56-bridge.2.patch` 中的 CA DPAPI、不落盘对话正文和 Effort 跨重启保留未纳入这份 0.2.73 补丁。
+
 ## 0.0.10（修复 Magpie 热更新后思考强度从 Max 回到 High）
 
 - **根因**：模型目录始终把 High 标为默认 Effort 变体，引擎重启和目录重建没有保留用户最近使用的 Effort；Magpie 热更新触发后台重装后，客户端重新拉取目录便回到 High。

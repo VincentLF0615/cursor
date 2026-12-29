@@ -65,7 +65,7 @@ node install.js uninstall
 
 - Windows x64（ARM64 以 x64 模拟方式运行）
 - 当前引擎已验证 Cursor / Grok Build `3.28.x–3.36.4`（3.36.4 的模型预设与重启保留采用上游同版本真机验证结果）。更高版本不会被强制阻止，控制台会显示“未验证”，建议先做一次短对话和工具调用自检。
-- Cursor 私有协议变化或需要更新内置引擎时，引擎源码基线为 fork 标签 `VincentLF0615/cursor-byok-enhanced` 的 `engine-0.2.56-bridge.1`（基于上游 `engine-0.2.56`，提交 `22b484c`），当前修复补丁归档在 `engine-patches/0.2.56-bridge.2.patch`。交叉编译 `cargo build --release --target x86_64-pc-windows-gnu -p cursor-server --bin cursor-magpie-bridge` 后替换 `bin/win32-x64/cursor-magpie-bridge.exe`，并更新 `integrity.json` 的 `engineVersion` 与 SHA-256。
+- Cursor 私有协议变化或需要更新内置引擎时，当前随包引擎源码基线仍为 fork 标签 `VincentLF0615/cursor-byok-enhanced` 的 `engine-0.2.56-bridge.1`（基于上游 `engine-0.2.56`，提交 `22b484c`），对应修复补丁归档在 `engine-patches/0.2.56-bridge.2.patch`。面向当前上游 `engine-0.2.73`（提交 `d0671908c5`）的多 reasoning 签名补丁归档在 `engine-patches/0.2.73-bridge.1.patch`：结构化回放 envelope 优先于后续 `cursor_opaque` 签名，多个 `cursor_opaque` 保留第一个，多个结构化 envelope 也保留第一个。交叉编译 `cargo build --release --target x86_64-pc-windows-gnu -p cursor-server --bin cursor-magpie-bridge` 后替换 `bin/win32-x64/cursor-magpie-bridge.exe`，并更新 `integrity.json` 的 `engineVersion` 与 SHA-256。
 
 ## 本地验证
 
@@ -102,7 +102,7 @@ npm pack --dry-run
 
 ### 引擎来源与校验
 
-原生引擎来自 [kingchen95272025/cursor-byok-enhanced](https://github.com/kingchen95272025/cursor-byok-enhanced)（MIT，上游 [leookun/cursor-byok](https://github.com/leookun/cursor-byok)）。内置的 0.2.56-bridge.2 以 fork 标签 `engine-0.2.56-bridge.1` 为基线，叠加模型 Effort 偏好保留修复（完整差异见 [engine-patches/0.2.56-bridge.2.patch](https://github.com/VincentLF0615/cursor/blob/master/engine-patches/0.2.56-bridge.2.patch)：多 reasoning 签名优先保留结构化 envelope、不再落盘对话正文、CA 私钥 DPAPI、模型默认变体跨目录重建与重启保留）。二进制的 SHA-256 固定在 `integrity.json`，安装时和每次启动前校验；也可以按补丁从源码重新构建。引擎实现的是 Cursor 私有协议，开源不等于官方支持；不信任这个二进制时，请不要在连接桥接的情况下使用官方模型。
+原生引擎来自 [kingchen95272025/cursor-byok-enhanced](https://github.com/kingchen95272025/cursor-byok-enhanced)（MIT，上游 [leookun/cursor-byok](https://github.com/leookun/cursor-byok)）。内置的 0.2.56-bridge.2 以 fork 标签 `engine-0.2.56-bridge.1` 为基线，叠加模型 Effort 偏好保留修复（完整差异见 [engine-patches/0.2.56-bridge.2.patch](https://github.com/VincentLF0615/cursor/blob/master/engine-patches/0.2.56-bridge.2.patch)：多 reasoning 签名优先保留结构化 envelope、不再落盘对话正文、CA 私钥 DPAPI、模型默认变体跨目录重建与重启保留）。当前上游 0.2.73 的对应签名补丁见 [engine-patches/0.2.73-bridge.1.patch](https://github.com/VincentLF0615/cursor/blob/master/engine-patches/0.2.73-bridge.1.patch)。二进制的 SHA-256 固定在 `integrity.json`，安装时和每次启动前校验；也可以按补丁从源码重新构建。引擎实现的是 Cursor 私有协议，开源不等于官方支持；不信任这个二进制时，请不要在连接桥接的情况下使用官方模型。
 
 ## 更新
 
@@ -116,7 +116,7 @@ npm pack --dry-run
 
 - [932633145/magpie-agent-cursor-bridge](https://github.com/932633145/magpie-agent-cursor-bridge)
 - [kingchen95272025/magpie-agent-cursor-bridge-enhanced](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced)
-- 原生引擎：[kingchen95272025/cursor-byok-enhanced](https://github.com/kingchen95272025/cursor-byok-enhanced) `engine-0.2.56` + fork 修复补丁 `0.2.56-bridge.2`
+- 原生引擎：[kingchen95272025/cursor-byok-enhanced](https://github.com/kingchen95272025/cursor-byok-enhanced) `engine-0.2.56` + fork 修复补丁 `0.2.56-bridge.2`；当前上游 `engine-0.2.73` 的多 reasoning 签名补丁为 `0.2.73-bridge.1`
 
 相对上游的主要改动：仅支持 Windows、内置 Windows 引擎与离线安装、默认保留官方模型并支持免登录使用 Magpie 模型、Remote-SSH 远端 profile 同时导出大小写代理（含 `no_proxy`）、多 reasoning 签名时优先保留结构化回放 envelope、不再把对话正文写入数据库、CA 私钥 DPAPI 保护、模型 Effort 偏好跨热更新与引擎重启保留。
 
